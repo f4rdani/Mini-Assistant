@@ -37,6 +37,7 @@ fn upstream_code_error(text: &str) -> Option<String> {
     Some(format!("upstream {code}: {msg}{hint}"))
 }
 
+#[derive(Clone)]
 pub struct DeepSeekClient {
     http: reqwest::Client,
     /// Separate client for user supplied urls: no redirects, hard timeout.
@@ -103,7 +104,19 @@ impl DeepSeekClient {
         Ok(h)
     }
 
-    async fn pow_header(&self, acc: &Account, target_path: &str) -> anyhow::Result<Option<String>> {
+    pub async fn pow_header(&self, acc: &Account, target_path: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .pow_header_with_expiry(acc, target_path)
+            .await?
+            .map(|(header, _)| header))
+    }
+
+    /// Requests and solves a DeepSeek PoW challenge, returning `(header, expire_at_ms)`.
+    pub async fn pow_header_with_expiry(
+        &self,
+        acc: &Account,
+        target_path: &str,
+    ) -> anyhow::Result<Option<(String, u64)>> {
         if !self.cfg.pow_enabled {
             return Ok(None);
         }
@@ -134,12 +147,13 @@ impl DeepSeekClient {
             .or_else(|| v.pointer("/data/biz_data"))
             .ok_or_else(|| anyhow::anyhow!("create_pow_challenge: {}", truncate(&text, 400)))?;
         let challenge: PowChallenge = serde_json::from_value(biz.clone())?;
+        let expire_ms = pow::normalize_expire_ms(challenge.expire_at);
 
         // interpreting the wasm is CPU bound: keep it off the async worker
         let answer = tokio::task::spawn_blocking(move || pow::solve(&challenge))
             .await
             .context("pow task panicked")??;
-        Ok(Some(answer))
+        Ok(Some((answer, expire_ms)))
     }
 
     pub async fn create_session(&self, acc: &Account) -> anyhow::Result<String> {
@@ -172,16 +186,32 @@ impl DeepSeekClient {
     }
 
     /// Open the SSE stream for one completion.
+    #[allow(dead_code)]
     pub async fn completion(
         &self,
         acc: &Account,
         body: &serde_json::Value,
     ) -> anyhow::Result<ByteStream> {
+        self.completion_with_pow(acc, body, None).await
+    }
+
+    /// Opens the SSE stream using a precomputed PoW header when provided,
+    /// avoiding a sequential PoW round-trip on the hot path.
+    pub async fn completion_with_pow(
+        &self,
+        acc: &Account,
+        body: &serde_json::Value,
+        precomputed_pow: Option<String>,
+    ) -> anyhow::Result<ByteStream> {
         let url = format!("{}{}", self.cfg.upstream, self.cfg.completion_path);
         let mut h = self.base_headers(acc)?;
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         h.insert("accept", HeaderValue::from_static("*/*"));
-        if let Some(pow) = self.pow_header(acc, &self.cfg.completion_path).await? {
+        let pow_opt = match precomputed_pow {
+            Some(p) => Some(p),
+            None => self.pow_header(acc, &self.cfg.completion_path).await?,
+        };
+        if let Some(pow) = pow_opt {
             h.insert(
                 "x-ds-pow-response",
                 HeaderValue::from_str(&pow).context("pow header not ascii")?,
@@ -303,7 +333,7 @@ impl DeepSeekClient {
             "{}/api/v0/file/fetch_files?file_ids={}",
             self.cfg.upstream, id
         );
-        for attempt in 0..60 {
+        for attempt in 0..90 {
             let h = self.base_headers(acc)?;
             let resp = self
                 .http
@@ -323,10 +353,17 @@ impl DeepSeekClient {
                 "SUCCESS" => return Ok(()),
                 "FAILED" => anyhow::bail!("file processing failed upstream"),
                 _ => {
-                    if attempt == 59 {
-                        anyhow::bail!("file still {state} after 36s");
+                    if attempt == 89 {
+                        anyhow::bail!("file still {state} after ~38s");
                     }
-                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let delay_ms = if attempt < 4 {
+                        150
+                    } else if attempt < 10 {
+                        250
+                    } else {
+                        450
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
             }
         }

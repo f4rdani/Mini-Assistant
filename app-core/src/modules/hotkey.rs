@@ -1,7 +1,8 @@
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY, WM_USER};
 
 pub const MOD_ALT: u32 = 0x0001;
@@ -35,6 +36,7 @@ unsafe extern "system" {
 }
 
 type HotkeyCallback = Box<dyn Fn() + Send + 'static>;
+type ReloadReply = OnceLock<Mutex<Option<mpsc::SyncSender<Result<(), String>>>>>;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 static HOTKEY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
@@ -43,10 +45,62 @@ static CURRENT_VK: AtomicU32 = AtomicU32::new(0x51); // 'Q'
 static CURRENT_TRANS_MOD: AtomicU32 = AtomicU32::new(MOD_ALT | MOD_NOREPEAT);
 static CURRENT_TRANS_VK: AtomicU32 = AtomicU32::new(0x54); // 'T'
 static TRANSLATE_CALLBACK: OnceLock<Mutex<Option<HotkeyCallback>>> = OnceLock::new();
+static RELOAD_HUD_REPLY: ReloadReply = OnceLock::new();
+static RELOAD_TRANS_REPLY: ReloadReply = OnceLock::new();
+
+pub fn is_no_modifier(modifier: &str) -> bool {
+    matches!(
+        modifier.trim().to_ascii_lowercase().as_str(),
+        "" | "none" | "tanpa" | "single" | "-" | "none (1-key)" | "tanpa (1 tombol)"
+    )
+}
+
+pub fn is_safe_single_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_uppercase().as_str(),
+        "F1" | "F2"
+            | "F3"
+            | "F4"
+            | "F5"
+            | "F6"
+            | "F7"
+            | "F8"
+            | "F9"
+            | "F10"
+            | "F11"
+            | "F12"
+            | "`"
+            | "~"
+            | "TILDE"
+            | "INSERT"
+            | "INS"
+            | "PAUSE"
+            | "SCROLL"
+            | "SCROLLLOCK"
+            | "HOME"
+            | "END"
+            | "PGUP"
+            | "PAGEUP"
+            | "PGDN"
+            | "PAGEDOWN"
+    )
+}
+
+pub fn format_shortcut(modifier: &str, key: &str) -> String {
+    let k = key.trim();
+    if is_no_modifier(modifier) {
+        k.to_string()
+    } else {
+        format!("{}+{k}", modifier.trim())
+    }
+}
 
 pub fn parse_modifier_code(modifier: &str) -> u32 {
+    if is_no_modifier(modifier) {
+        return MOD_NOREPEAT;
+    }
     let mut mods = MOD_NOREPEAT;
-    match modifier.to_lowercase().as_str() {
+    match modifier.trim().to_lowercase().as_str() {
         "ctrl" | "control" => mods |= MOD_CONTROL,
         "shift" => mods |= MOD_SHIFT,
         "ctrl_shift" | "ctrl+shift" => mods |= MOD_CONTROL | MOD_SHIFT,
@@ -58,10 +112,17 @@ pub fn parse_modifier_code(modifier: &str) -> u32 {
 }
 
 pub fn parse_key_code(key: &str) -> u32 {
-    match key.to_uppercase().as_str() {
+    match key.trim().to_uppercase().as_str() {
         "SPACE" => 0x20,
         "TILDE" | "`" | "~" => 0xC0,
         "TAB" => 0x09,
+        "INSERT" | "INS" => 0x2D,
+        "PAUSE" => 0x13,
+        "SCROLL" | "SCROLLLOCK" => 0x91,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        "PGUP" | "PAGEUP" => 0x21,
+        "PGDN" | "PAGEDOWN" => 0x22,
         "F1" => 0x70,
         "F2" => 0x71,
         "F3" => 0x72,
@@ -104,42 +165,125 @@ pub fn parse_key_code(key: &str) -> u32 {
     }
 }
 
-pub fn update_global_hotkey(modifier: &str, key: &str) -> Result<(), String> {
-    let mods = parse_modifier_code(modifier);
-    let vk = parse_key_code(key);
+fn validate_shortcut(modifier: &str, key: &str) -> Result<(u32, u32), String> {
+    if is_no_modifier(modifier) && !is_safe_single_key(key) {
+        return Err(crate::modules::i18n::tr(
+            "Untuk mode 1 tombol, gunakan F1–F12, ~, Insert, Pause, Home/End, atau PgUp/PgDn agar tidak mengganggu mengetik.",
+            "For 1-key mode, choose F1–F12, ~, Insert, Pause, Home/End, or PgUp/PgDn so normal typing is unaffected.",
+        )
+        .to_string());
+    }
+    Ok((parse_modifier_code(modifier), parse_key_code(key)))
+}
 
-    CURRENT_MOD.store(mods, Ordering::SeqCst);
-    CURRENT_VK.store(vk, Ordering::SeqCst);
-
-    let thread_id = HOTKEY_THREAD_ID.load(Ordering::SeqCst);
-    if thread_id > 0 {
-        unsafe {
-            PostThreadMessageW(thread_id, WM_RELOAD_HOTKEY, 0, 0);
+fn send_reload_reply(slot: &ReloadReply, res: Result<(), String>) {
+    if let Some(lock) = slot.get() {
+        if let Ok(mut guard) = lock.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(res);
+            }
         }
     }
-    Ok(())
+}
+
+fn apply_hotkey_reload(
+    mod_atom: &AtomicU32,
+    vk_atom: &AtomicU32,
+    reply_slot: &ReloadReply,
+    msg_id: u32,
+    modifier: &str,
+    key: &str,
+) -> Result<(), String> {
+    let (mods, vk) = validate_shortcut(modifier, key)?;
+    let thread_id = HOTKEY_THREAD_ID.load(Ordering::SeqCst);
+    if thread_id == 0 {
+        mod_atom.store(mods, Ordering::SeqCst);
+        vk_atom.store(vk, Ordering::SeqCst);
+        return Ok(());
+    }
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let lock = reply_slot.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(tx);
+    }
+
+    let prev_m = mod_atom.swap(mods, Ordering::SeqCst);
+    let prev_v = vk_atom.swap(vk, Ordering::SeqCst);
+
+    let posted = unsafe { PostThreadMessageW(thread_id, msg_id, 0, 0) != 0 };
+    if !posted {
+        mod_atom.store(prev_m, Ordering::SeqCst);
+        vk_atom.store(prev_v, Ordering::SeqCst);
+        if let Ok(mut guard) = lock.lock() {
+            guard.take();
+        }
+        return Ok(());
+    }
+
+    match rx.recv_timeout(Duration::from_millis(400)) {
+        Ok(res) => res,
+        Err(_) => Ok(()),
+    }
+}
+
+pub fn update_global_hotkey(modifier: &str, key: &str) -> Result<(), String> {
+    apply_hotkey_reload(
+        &CURRENT_MOD,
+        &CURRENT_VK,
+        &RELOAD_HUD_REPLY,
+        WM_RELOAD_HOTKEY,
+        modifier,
+        key,
+    )
 }
 
 pub fn update_translate_hotkey(modifier: &str, key: &str) -> Result<(), String> {
-    let mods = parse_modifier_code(modifier);
-    let vk = parse_key_code(key);
-
-    CURRENT_TRANS_MOD.store(mods, Ordering::SeqCst);
-    CURRENT_TRANS_VK.store(vk, Ordering::SeqCst);
-
-    let thread_id = HOTKEY_THREAD_ID.load(Ordering::SeqCst);
-    if thread_id > 0 {
-        unsafe {
-            PostThreadMessageW(thread_id, WM_RELOAD_TRANS_HOTKEY, 0, 0);
-        }
-    }
-    Ok(())
+    apply_hotkey_reload(
+        &CURRENT_TRANS_MOD,
+        &CURRENT_TRANS_VK,
+        &RELOAD_TRANS_REPLY,
+        WM_RELOAD_TRANS_HOTKEY,
+        modifier,
+        key,
+    )
 }
 
 pub fn set_translate_hotkey_callback(on_translate: Box<dyn Fn() + Send + 'static>) {
     let lock = TRANSLATE_CALLBACK.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(on_translate);
+    }
+}
+
+unsafe fn reload_registered_hotkey(
+    id: i32,
+    prev_m: &mut u32,
+    prev_v: &mut u32,
+    mod_atom: &AtomicU32,
+    vk_atom: &AtomicU32,
+    reply_slot: &ReloadReply,
+) {
+    let new_m = mod_atom.load(Ordering::SeqCst);
+    let new_v = vk_atom.load(Ordering::SeqCst);
+    UnregisterHotKey(null_mut(), id);
+    if RegisterHotKey(null_mut(), id, new_m, new_v) != 0 {
+        *prev_m = new_m;
+        *prev_v = new_v;
+        send_reload_reply(reply_slot, Ok(()));
+    } else {
+        // Roll back to previous working registration and report error.
+        let _ = RegisterHotKey(null_mut(), id, *prev_m, *prev_v);
+        mod_atom.store(*prev_m, Ordering::SeqCst);
+        vk_atom.store(*prev_v, Ordering::SeqCst);
+        send_reload_reply(
+            reply_slot,
+            Err(crate::modules::i18n::tr(
+                "Tombol sudah dipakai aplikasi lain atau Windows.",
+                "Key is already registered by another app or Windows.",
+            )
+            .to_string()),
+        );
     }
 }
 
@@ -183,16 +327,23 @@ pub fn start_global_hotkey_listener(on_summon: Box<dyn Fn() + Send + 'static>) {
                         }
                     }
                 } else if msg.message == WM_RELOAD_HOTKEY {
-                    // Dinamis: Lepas hotkey lama dan daftarkan hotkey baru
-                    UnregisterHotKey(null_mut(), HOTKEY_ID);
-                    current_m = CURRENT_MOD.load(Ordering::SeqCst);
-                    current_v = CURRENT_VK.load(Ordering::SeqCst);
-                    let _ = RegisterHotKey(null_mut(), HOTKEY_ID, current_m, current_v);
+                    reload_registered_hotkey(
+                        HOTKEY_ID,
+                        &mut current_m,
+                        &mut current_v,
+                        &CURRENT_MOD,
+                        &CURRENT_VK,
+                        &RELOAD_HUD_REPLY,
+                    );
                 } else if msg.message == WM_RELOAD_TRANS_HOTKEY {
-                    UnregisterHotKey(null_mut(), TRANSLATE_HOTKEY_ID);
-                    trans_m = CURRENT_TRANS_MOD.load(Ordering::SeqCst);
-                    trans_v = CURRENT_TRANS_VK.load(Ordering::SeqCst);
-                    let _ = RegisterHotKey(null_mut(), TRANSLATE_HOTKEY_ID, trans_m, trans_v);
+                    reload_registered_hotkey(
+                        TRANSLATE_HOTKEY_ID,
+                        &mut trans_m,
+                        &mut trans_v,
+                        &CURRENT_TRANS_MOD,
+                        &CURRENT_TRANS_VK,
+                        &RELOAD_TRANS_REPLY,
+                    );
                 }
             }
         }
@@ -230,5 +381,40 @@ pub fn stop_global_hotkeys() {
         unsafe {
             PostThreadMessageW(tid, WM_QUIT, 0, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_one_key_modifiers_safe_keys_and_formatting() {
+        assert!(is_no_modifier("None"));
+        assert!(is_no_modifier("tanpa (1 tombol)"));
+        assert!(is_no_modifier(""));
+        assert!(!is_no_modifier("Alt"));
+
+        assert_eq!(parse_modifier_code("None"), MOD_NOREPEAT);
+        assert_eq!(parse_modifier_code("Alt"), MOD_ALT | MOD_NOREPEAT);
+        assert_eq!(parse_modifier_code("Ctrl+Alt"), MOD_CONTROL | MOD_ALT | MOD_NOREPEAT);
+
+        assert_eq!(parse_key_code("F1"), 0x70);
+        assert_eq!(parse_key_code("F11"), 0x7A);
+        assert_eq!(parse_key_code("Insert"), 0x2D);
+        assert_eq!(parse_key_code("Pause"), 0x13);
+        assert_eq!(parse_key_code("~"), 0xC0);
+
+        assert!(is_safe_single_key("F1"));
+        assert!(is_safe_single_key("Insert"));
+        assert!(is_safe_single_key("~"));
+        assert!(!is_safe_single_key("T"));
+        assert!(!is_safe_single_key("R"));
+
+        assert_eq!(format_shortcut("None", "F1"), "F1");
+        assert_eq!(format_shortcut("Alt", "R"), "Alt+R");
+
+        assert!(validate_shortcut("None", "T").is_err());
+        assert_eq!(validate_shortcut("None", "F1").unwrap(), (MOD_NOREPEAT, 0x70));
     }
 }

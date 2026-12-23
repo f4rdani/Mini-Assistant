@@ -25,6 +25,12 @@ slint = { version = "1.18", default-features = false, features = [
     "compat-1-2",
 ] }
 windows = { version = "0.62", default-features = false, features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

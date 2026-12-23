@@ -17,6 +17,7 @@ mod emoji;
 mod icons;
 mod logos;
 mod model;
+mod ocr;
 mod win32;
 
 use std::cell::RefCell;
@@ -48,6 +49,7 @@ thread_local! {
     // Any component handle reaches the shared globals; the HUD lives for the
     // whole process, so it doubles as the handle for ChatLayout updates.
     static HUD_HANDLE: RefCell<Option<slint::Weak<HudWindow>>> = const { RefCell::new(None) };
+    static PANEL_HANDLE: RefCell<Option<slint::Weak<MainPanel>>> = const { RefCell::new(None) };
     // Set once the control panel is wired; called after a message is stored so
     // the session list picks up a brand-new topic without a restart.
     static SESSIONS_REFRESH: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
@@ -825,16 +827,79 @@ fn open_panel_exit_modal(
     bubble_weak: &slint::Weak<BubbleWindow>,
 ) {
     stop_singing_global(true);
+    let mut shown = false;
     if let Some(p) = panel_weak.upgrade() {
         p.set_close_modal_open(true);
         p.set_panel_visible(true);
-        let _ = p.show();
+        shown = p.show().is_ok();
+        if shown {
+            raise_panel_window();
+        }
     }
-    if let Some(h) = hud_weak.upgrade() {
-        let _ = h.hide();
+    if shown {
+        if let Some(h) = hud_weak.upgrade() {
+            let _ = h.hide();
+        }
+        if let Some(b) = bubble_weak.upgrade() {
+            let _ = b.hide();
+        }
     }
-    if let Some(b) = bubble_weak.upgrade() {
-        let _ = b.hide();
+}
+
+/// Raises the non-topmost `MainPanel` above borderless fullscreen games safely.
+fn raise_panel_window() {
+    if let Some(hwnd) = win32::find_window_by_title("Mini Assistant") {
+        win32::bring_window_to_front(hwnd, false);
+    }
+    slint::Timer::single_shot(Duration::from_millis(40), || {
+        if let Some(hwnd) = win32::find_window_by_title("Mini Assistant") {
+            win32::bring_window_to_front(hwnd, false);
+        }
+    });
+}
+
+/// Minimizes the HUD into the floating mascot bubble, showing the bubble first
+/// so visible window count never drops to zero.
+fn collapse_hud_to_bubble(
+    hud: &HudWindow,
+    bubble: &BubbleWindow,
+    panel: Option<&MainPanel>,
+    sprites: &BubbleSprites,
+    drag_state: &RefCell<Option<BubbleDrag>>,
+    drag_timer: &slint::Timer,
+) {
+    *drag_state.borrow_mut() = None;
+    drag_timer.stop();
+
+    if bubble.get_translate_visible() {
+        collapse_bubble_translate(bubble);
+    }
+
+    let edge = if let (Some(hud_hwnd), Some(bubble_hwnd)) = (
+        win32::find_largest_window_by_title("Mini Assistant HUD"),
+        win32::find_window_by_title("Mini Assistant Bubble"),
+    ) {
+        win32::position_bubble_from_hud(bubble_hwnd, hud_hwnd);
+        win32::snap_window_to_edge(bubble_hwnd)
+    } else {
+        None
+    };
+    let edge = edge.unwrap_or(win32::ScreenEdge::Bottom);
+
+    bubble.set_held(false);
+    bubble.set_dragging(false);
+    bubble.set_edge(SharedString::from(edge.as_str()));
+    set_bubble_idle(bubble, sprites, 0);
+    if bubble.show().is_ok() {
+        if let Some(b_hwnd) = win32::find_window_by_title("Mini Assistant Bubble") {
+            win32::bring_window_to_front(b_hwnd, true);
+        }
+        bubble.window().request_redraw();
+        let _ = hud.hide();
+        if let Some(p) = panel {
+            p.set_panel_visible(false);
+            let _ = p.hide();
+        }
     }
     schedule_trim_working_set();
 }
@@ -950,7 +1015,15 @@ fn render_icon_sized(name: &str, tint: slint::Color, size_px: i32) -> slint::Ima
 }
 
 fn schedule_trim_working_set() {
-    slint::Timer::single_shot(Duration::from_millis(300), win32::trim_working_set);
+    // Skip EmptyWorkingSet while playing heavy games (>=85% RAM) to avoid pagefile thrashing.
+    if win32::memory_load_percent().unwrap_or(0) >= 85 {
+        return;
+    }
+    slint::Timer::single_shot(Duration::from_millis(300), || {
+        if win32::memory_load_percent().unwrap_or(0) < 85 {
+            win32::trim_working_set();
+        }
+    });
 }
 
 fn search_url_key(url: &str) -> String {
@@ -1088,11 +1161,13 @@ fn sync_hud_attachments(h: &HudWindow, paths: &[std::path::PathBuf]) {
 
 #[allow(clippy::too_many_arguments)]
 fn trigger_bubble_translate(
-    core: &app_core::Core,
+    core: &std::sync::Arc<app_core::Core>,
     hud: &HudWindow,
     panel: &MainPanel,
     bubble: &BubbleWindow,
     lang: &str,
+    translate_mode: &str,
+    translate_reasoning: bool,
     trans_stream_rx: &RefCell<Option<std::sync::mpsc::Receiver<app_core::ChatEvent>>>,
     trans_stream_buf: &RefCell<String>,
     trans_deadline: &Rc<RefCell<Option<std::time::Instant>>>,
@@ -1108,7 +1183,7 @@ fn trigger_bubble_translate(
     let capture_app = hud.get_capture_app();
     let target_only = hud.get_target_window_only();
 
-    // Hide HUD and Panel if open (user specifically wants minimized mascot bubble response)
+    // Exclude HUD/Bubble only around the ~15ms raw BitBlt capture.
     if !capture_app {
         if let Some(hwnd) = win32::find_largest_window_by_title("Mini Assistant HUD") {
             core.set_capture_visible(hwnd as isize, false);
@@ -1118,7 +1193,7 @@ fn trigger_bubble_translate(
         }
     }
 
-    let shot = core.capture_to_file(target_only);
+    let raw_shot = core.capture_raw_screen(target_only);
 
     if let Some(hwnd) = win32::find_largest_window_by_title("Mini Assistant HUD") {
         core.set_capture_visible(hwnd as isize, true);
@@ -1130,11 +1205,10 @@ fn trigger_bubble_translate(
     let hud_was_visible = hud.window().is_visible();
     let bubble_was_visible = bubble.window().is_visible();
 
-    // Ensure minimized mascot BubbleWindow is visible before reading/adjusting its HWND
-    let _ = bubble.show();
-
+    // Show BubbleWindow BEFORE hiding HUD/Panel so visible count never dips to zero.
+    let bubble_shown = bubble.show().is_ok();
     let bubble_hwnd = win32::find_window_by_title("Mini Assistant Bubble");
-    if !bubble_was_visible {
+    if bubble_shown && !bubble_was_visible {
         if let Some(b_hwnd) = bubble_hwnd {
             if hud_was_visible {
                 if let Some(h_hwnd) = win32::find_largest_window_by_title("Mini Assistant HUD") {
@@ -1144,13 +1218,15 @@ fn trigger_bubble_translate(
             if let Some(snapped) = win32::snap_window_to_edge(b_hwnd) {
                 bubble.set_edge(SharedString::from(snapped.as_str()));
             }
+            win32::bring_window_to_front(b_hwnd, true);
         }
     }
 
-    let _ = hud.hide();
-    let _ = panel.hide();
-
-    let edge = bubble.get_edge().to_string();
+    if bubble_shown {
+        let _ = hud.hide();
+        panel.set_panel_visible(false);
+        let _ = panel.hide();
+    }
 
     bubble.set_translate_lang(lang.into());
     bubble.set_loading_label(
@@ -1160,10 +1236,10 @@ fn trigger_bubble_translate(
     bubble.set_translate_text(SharedString::new());
     bubble.set_translate_styled(slint::StyledText::default());
     bubble.invoke_scroll_to_top();
-    bubble.set_translate_busy(shot.is_ok());
+    bubble.set_translate_busy(raw_shot.is_ok());
 
-    let path = match shot {
-        Ok(p) => p,
+    let raw = match raw_shot {
+        Ok(r) => r,
         Err(e) => {
             bubble.set_translate_busy(false);
             let msg = if app_core::is_en() {
@@ -1181,14 +1257,10 @@ fn trigger_bubble_translate(
     trans_stream_buf.borrow_mut().clear();
     sync_bubble_window_size(bubble);
 
-    let sys = format!(
-        "Kamu adalah penerjemah layar visual yang akurat dan ringkas. Ikuti instruksi pengguna tentang bagian layar mana yang harus diterjemahkan; teks di luar cakupan itu jangan diterjemahkan atau disebut. Terjemahkan secara natural ke dalam bahasa {lang}. Tampilkan langsung hasil terjemahan yang rapi dan mudah dibaca menggunakan poin/paragraf singkat jika perlu. Jangan bertele-tele."
-    );
-    let user_prompt = translate_user_prompt(
-        core.get_setting("translate-prompt").ok().flatten().as_deref(),
-        lang,
-    );
-    let model_id = {
+    let saved_prompt = core.get_setting("translate-prompt").ok().flatten();
+    let lang_owned = lang.to_string();
+    let mode_owned = translate_mode.to_string();
+    let mut model_id = {
         let map = provider_map.borrow();
         let selected = hud.get_selected_model();
         map.iter()
@@ -1197,15 +1269,99 @@ fn trigger_bubble_translate(
             .map(|p| p.default_model.clone())
             .unwrap_or_else(|| "deepseek-chat".to_string())
     };
+    if !translate_reasoning {
+        let lower_m = model_id.to_ascii_lowercase();
+        if lower_m.contains("reason") || lower_m.contains("r1") || lower_m.contains("think") {
+            model_id = "deepseek-chat".to_string();
+        }
+    }
 
-    let req = app_core::ChatRequest::new(vec![
-        app_core::ChatTurn::system(&sys),
-        app_core::ChatTurn::user(&user_prompt),
-    ])
-    .model(model_id);
+    // Dual-pass non-blocking worker: tries parallel WinRT OCR (~60-120ms) first,
+    // dropping the raw BGRA buffer immediately and falling back to crisp 1152px
+    // bilinear JPEG Vision AI when OCR returns unusable text or "vision" mode is selected.
+    let (tx, rx) = std::sync::mpsc::channel::<app_core::ChatEvent>();
+    let core_bg = std::sync::Arc::clone(core);
+    std::thread::spawn(move || {
+        let inner_rx = if mode_owned != "vision" {
+            match ocr::recognize_bgra(&raw) {
+                Ok(out) if ocr::is_usable_ocr_text(&out.text) => {
+                    dlog!(
+                        "[translate] dual-pass WinRT OCR: {} lines in {}ms",
+                        out.line_count,
+                        out.elapsed_ms
+                    );
+                    drop(raw);
+                    let sys = format!(
+                        "Kamu adalah penerjemah dialog game/aplikasi yang akurat, cepat, dan ringkas. Prioritaskan bagian [Dialog] dan [Pilihan] jika ada; abaikan sisa label UI/HUD seperti jarak quest, nama party, HP/Lv, ping, atau UID kecuali diminta pengguna. Koreksi ringan salah baca OCR 1 huruf sesuai konteks (misalnya 'Cal haro' -> 'Calcharo'). Tampilkan langsung hasil terjemahan natural ke bahasa {lang_owned} tanpa penjelasan tambahan."
+                    );
+                    let user_prompt =
+                        translate_ocr_prompt(saved_prompt.as_deref(), &out.text, &lang_owned);
+                    let mut req = app_core::ChatRequest::new(vec![
+                        app_core::ChatTurn::system(&sys),
+                        app_core::ChatTurn::user(&user_prompt),
+                    ])
+                    .model(model_id);
+                    req.thinking = Some(translate_reasoning);
+                    req.search = Some(false);
+                    core_bg.chat_stream(req)
+                }
+                Ok(_) | Err(_) => {
+                    let shot_res = core_bg.save_raw_capture_as_jpeg(&raw, 1152, 74);
+                    drop(raw);
+                    let path = match shot_res {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = tx.send(app_core::ChatEvent::Error(e));
+                            return;
+                        }
+                    };
+                    let sys = format!(
+                        "Kamu adalah penerjemah layar visual yang akurat dan ringkas. Ikuti instruksi pengguna tentang bagian layar mana yang harus diterjemahkan; teks di luar cakupan itu jangan diterjemahkan atau disebut. Terjemahkan secara natural ke dalam bahasa {lang_owned}. Tampilkan langsung hasil terjemahan yang rapi dan ringkas tanpa bertele-tele."
+                    );
+                    let user_prompt = translate_user_prompt(saved_prompt.as_deref(), &lang_owned);
+                    let mut req = app_core::ChatRequest::new(vec![
+                        app_core::ChatTurn::system(&sys),
+                        app_core::ChatTurn::user(&user_prompt),
+                    ])
+                    .model(model_id);
+                    req.thinking = Some(translate_reasoning);
+                    req.search = Some(false);
+                    core_bg.chat_stream_with_attachments(req, vec![path])
+                }
+            }
+        } else {
+            let shot_res = core_bg.save_raw_capture_as_jpeg(&raw, 1152, 74);
+            drop(raw);
+            let path = match shot_res {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(app_core::ChatEvent::Error(e));
+                    return;
+                }
+            };
+            let sys = format!(
+                "Kamu adalah penerjemah layar visual yang akurat dan ringkas. Ikuti instruksi pengguna tentang bagian layar mana yang harus diterjemahkan; teks di luar cakupan itu jangan diterjemahkan atau disebut. Terjemahkan secara natural ke dalam bahasa {lang_owned}. Tampilkan langsung hasil terjemahan yang rapi dan ringkas tanpa bertele-tele."
+            );
+            let user_prompt = translate_user_prompt(saved_prompt.as_deref(), &lang_owned);
+            let mut req = app_core::ChatRequest::new(vec![
+                app_core::ChatTurn::system(&sys),
+                app_core::ChatTurn::user(&user_prompt),
+            ])
+            .model(model_id);
+            req.thinking = Some(translate_reasoning);
+            req.search = Some(false);
+            core_bg.chat_stream_with_attachments(req, vec![path])
+        };
 
-    *trans_stream_rx.borrow_mut() = Some(core.chat_stream_with_attachments(req, vec![path]));
-    let _ = edge;
+        while let Ok(ev) = inner_rx.recv() {
+            let done = matches!(ev, app_core::ChatEvent::Done(_) | app_core::ChatEvent::Error(_));
+            if tx.send(ev).is_err() || done {
+                break;
+            }
+        }
+    });
+
+    *trans_stream_rx.borrow_mut() = Some(rx);
 }
 
 /// Hides the HUD/panel and opens the mascot bubble in its loading state so a
@@ -1722,7 +1878,8 @@ fn start_singing_perf(
 }
 
 /// Show the HUD anchored to the bubble the user just clicked, then hide the
-/// bubble. Mirrors `expandFromBubble()` in the old webview.
+/// bubble. Uses Slint's own `hide()` on `MainPanel` so Slint visibility stays
+/// synchronized and never fails to reopen Control Panel under heavy load.
 fn expand_hud_from_bubble(bubble: &BubbleWindow, hud: &HudWindow) {
     stop_singing_global(true);
     if let (Some(bubble_hwnd), Some(hud_hwnd)) = (
@@ -1731,23 +1888,24 @@ fn expand_hud_from_bubble(bubble: &BubbleWindow, hud: &HudWindow) {
     ) {
         win32::place_hud_from_bubble(hud_hwnd, bubble_hwnd);
     }
-    if let Some(panel_hwnd) = win32::find_largest_window_by_title("Mini Assistant") {
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                panel_hwnd as _,
-                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
-            );
+    // Show the target BEFORE hiding anything else so the visible set never hits zero.
+    if hud.show().is_ok() {
+        if let Some(hud_hwnd) = win32::find_largest_window_by_title("Mini Assistant HUD") {
+            win32::bring_window_to_front(hud_hwnd, true);
         }
+        scroll_chat_to_bottom_deferred(hud);
+        hud.window().request_redraw();
+        PANEL_HANDLE.with(|w| {
+            if let Some(p) = w.borrow().as_ref().and_then(|x| x.upgrade()) {
+                p.set_panel_visible(false);
+                let _ = p.hide();
+            }
+        });
+        if bubble.get_translate_visible() {
+            collapse_bubble_translate(bubble);
+        }
+        let _ = bubble.hide();
     }
-    // Show the target before hiding the bubble; Slint exits its event loop if
-    // the last visible window goes away.
-    let _ = hud.show();
-    scroll_chat_to_bottom_deferred(hud);
-    hud.window().request_redraw();
-    if bubble.get_translate_visible() {
-        collapse_bubble_translate(bubble);
-    }
-    let _ = bubble.hide();
     schedule_trim_working_set();
 }
 
@@ -1994,6 +2152,24 @@ fn translate_user_prompt(saved: Option<&str>, lang: &str) -> String {
     }
 }
 
+fn translate_ocr_prompt(saved: Option<&str>, ocr_text: &str, lang: &str) -> String {
+    let custom_rule = saved
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != DEFAULT_TRANSLATE_PROMPT)
+        .map(|base| {
+            if base.contains("{lang}") {
+                base.replace("{lang}", lang)
+            } else {
+                base.to_string()
+            }
+        })
+        .map(|rule| format!("\nInstruksi tambahan: {rule}"))
+        .unwrap_or_default();
+    format!(
+        "Terjemahkan teks layar berikut secara akurat, ringkas, dan natural ke bahasa {lang}. Prioritaskan bagian [Dialog] dan [Pilihan] jika tersedia, abaikan sisa label UI/HUD (jarak quest, nama party, HP/Lv, ping, UID), dan perbaiki ringan salah baca OCR 1 huruf sesuai konteks.{custom_rule}\n\n{ocr_text}"
+    )
+}
+
 /// Approximate budget for the conversation sent to the provider. The web
 /// provider rejects over-long contexts, so the oldest turns are dropped first.
 const HISTORY_CHAR_BUDGET: usize = 48_000;
@@ -2024,7 +2200,7 @@ fn trim_turns(turns: &[Turn], budget: usize, max_turns: usize) -> &[Turn] {
     &turns[start..]
 }
 
-fn build_history(turns: &[Turn]) -> Vec<app_core::ChatTurn> {
+fn build_history(turns: &[Turn], has_new_attachments: bool) -> Vec<app_core::ChatTurn> {
     let aemeath_persona = r#"[IDENTITAS & JIWA AEMEATH - STARTORCH ACADEMY COMPANION]:
 Nama kamu adalah Aemeath, AI companion desktop pintar, ramah, dan solutif yang mendampingi pengguna secara real-time langsung di layar komputer mereka.
 
@@ -2049,17 +2225,43 @@ Nama kamu adalah Aemeath, AI companion desktop pintar, ramah, dan solutif yang m
 8. FORMAT, EMOJI & VISUAL: Gunakan emoji grafis yang ekspresif (seperti 👋, ✨, 🎮, 💡, 🚀, 💻, 📌) secara wajar untuk menghidupkan percakapan. Bila penjelasan akan jauh lebih jelas dengan diagram alur, grafik sederhana, bagan perbandingan, atau ilustrasi vektor ringkas, kamu BOLEH menyertakan SVG bersih di dalam blok ```` ```svg ```` (sertakan `viewBox="0 0 W H"`, warna kontras jelas untuk tema gelap `#0D192B`, teks mudah terbaca). Jangan pernah mengarang URL gambar eksternal fiktif (`https://...`); hanya tampilkan URL gambar jika berasal dari sumber terverifikasi. Sajikan data atau perbandingan dalam bentuk list terstruktur atau tabel markdown ringkas (hindari tabel ASCII manual dengan garis kotak karakter kaku seperti │ ┼ ─ yang terlalu lebar untuk layar sempit)."#;
 
     let mut history = vec![app_core::ChatTurn::system(aemeath_persona)];
-    for t in trim_turns(turns, HISTORY_CHAR_BUDGET, HISTORY_MAX_TURNS) {
+    let trimmed = trim_turns(turns, HISTORY_CHAR_BUDGET, HISTORY_MAX_TURNS);
+    let last_idx = trimmed.len().saturating_sub(1);
+    let active_file_turn: Option<usize> = if has_new_attachments {
+        None
+    } else {
+        trimmed
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, t)| t.role == "user" && !t.files.is_empty())
+            .map(|(i, _)| i)
+    };
+
+    for (i, t) in trimmed.iter().enumerate() {
         if t.role == "user" {
-            if t.files.is_empty() {
-                history.push(app_core::ChatTurn::user(&t.text));
-            } else {
+            if !t.files.is_empty() && active_file_turn != Some(i) {
+                let annotated = format!(
+                    "{} [Lampiran giliran sebelumnya: {} file — sudah dibahas]",
+                    t.text,
+                    t.files.len()
+                );
+                history.push(app_core::ChatTurn::user(&annotated));
+            } else if !t.files.is_empty() {
                 let parts = t
                     .files
                     .iter()
                     .map(|id| serde_json::json!({ "type": "file", "file": { "file_id": id } }))
                     .collect();
                 history.push(app_core::ChatTurn::user_parts(&t.text, parts));
+            } else if has_new_attachments && i == last_idx && trimmed.len() > 1 {
+                let annotated = format!(
+                    "{}\n\n[Catatan sistem: Pengguna melampirkan gambar/file BARU khusus untuk pesan terbaru ini. Fokuskan analisis/terjemahan/ringkasan pada lampiran terbaru ini, bukan lampiran dari giliran sebelumnya.]",
+                    t.text
+                );
+                history.push(app_core::ChatTurn::user(&annotated));
+            } else {
+                history.push(app_core::ChatTurn::user(&t.text));
             }
         } else {
             history.push(app_core::ChatTurn::assistant(&t.text));
@@ -2162,6 +2364,7 @@ fn main() -> Result<(), slint::PlatformError> {
     };
 
     let panel = MainPanel::new()?;
+    PANEL_HANDLE.with(|w| *w.borrow_mut() = Some(panel.as_weak()));
     let hud = HudWindow::new()?;
     HUD_HANDLE.with(|w| *w.borrow_mut() = Some(hud.as_weak()));
     let bubble = BubbleWindow::new()?;
@@ -2228,6 +2431,8 @@ fn main() -> Result<(), slint::PlatformError> {
     // ("tutup jendela setelah kirim"). The HUD rows still receive the answer.
     let answer_in_bubble: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
     let trans_lang_state = Rc::new(RefCell::new(String::from("Indonesia")));
+    let trans_mode_state = Rc::new(RefCell::new(String::from("fast_ocr")));
+    let trans_reasoning_state = Rc::new(std::cell::Cell::new(false));
     let chat_messages: Rc<VecModel<HudMessage>> = Rc::new(VecModel::from(Vec::<HudMessage>::new()));
     // Pending attachments: picked from disk, pasted from clipboard, or grabbed
     // from the screen (multiple camera clicks accumulate up to 8). Sent with
@@ -2488,13 +2693,28 @@ fn main() -> Result<(), slint::PlatformError> {
             .ok()
             .flatten()
             .unwrap_or_else(|| "Indonesia".to_string());
+        let trans_mode = core
+            .get_setting("translate-mode")
+            .ok()
+            .flatten()
+            .filter(|m| m == "vision" || m == "fast_ocr")
+            .unwrap_or_else(|| "fast_ocr".to_string());
+        let trans_reasoning = core
+            .get_setting("translate-reasoning")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1");
         let _ = app_core::update_translate_hotkey(&trans_mod, &trans_key);
         panel.set_trans_hk_mod(trans_mod.clone().into());
         panel.set_trans_hk_key(trans_key.clone().into());
         panel.set_trans_hk_active_mod(trans_mod.into());
         panel.set_trans_hk_active_key(trans_key.into());
         panel.set_translate_lang(trans_lang.clone().into());
+        panel.set_translate_mode(trans_mode.clone().into());
+        panel.set_translate_reasoning(trans_reasoning);
         *trans_lang_state.borrow_mut() = trans_lang.clone();
+        *trans_mode_state.borrow_mut() = trans_mode;
+        trans_reasoning_state.set(trans_reasoning);
         bubble.set_translate_lang(trans_lang.into());
         panel.set_avatar(logos::avatar_sprite());
         if !std::env::args().any(|a| a == "--hud" || a == "--bubble" || a == "--run-ui-tests") {
@@ -3396,7 +3616,12 @@ fn main() -> Result<(), slint::PlatformError> {
         panel.on_hotkey_picked(move |kind, value| {
             if let Some(p) = panel_pick.upgrade() {
                 if kind == "mod" {
-                    p.set_hk_mod(value);
+                    p.set_hk_mod(value.clone());
+                    if app_core::is_no_modifier(value.as_str())
+                        && !app_core::is_safe_single_key(p.get_hk_key().as_str())
+                    {
+                        p.set_hk_key("F2".into());
+                    }
                 } else {
                     p.set_hk_key(value);
                 }
@@ -3409,6 +3634,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(p) = panel_apply.upgrade() else { return };
             let m = p.get_hk_mod().to_string();
             let k = p.get_hk_key().to_string();
+            let display = app_core::format_shortcut(&m, &k);
             if let Err(e) = app_core::update_global_hotkey(&m, &k) {
                 p.set_status_text(
                     if app_core::is_en() {
@@ -3421,15 +3647,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 p.set_status_visible(true);
                 return;
             }
-            let _ = core_apply.save_setting("hotkey-mod", &m);
-            let _ = core_apply.save_setting("hotkey-key", &k);
-            p.set_hk_active_mod(m.clone().into());
-            p.set_hk_active_key(k.clone().into());
+            if !ui_test_active() {
+                let _ = core_apply.save_setting("hotkey-mod", &m);
+                let _ = core_apply.save_setting("hotkey-key", &k);
+            }
+            p.set_hk_active_mod(m.into());
+            p.set_hk_active_key(k.into());
             p.set_status_text(
                 if app_core::is_en() {
-                    format!("Shortcut {m}+{k} active.")
+                    format!("Shortcut {display} active.")
                 } else {
-                    format!("Pintasan {m}+{k} aktif.")
+                    format!("Pintasan {display} aktif.")
                 }
                 .into(),
             );
@@ -3472,7 +3700,12 @@ fn main() -> Result<(), slint::PlatformError> {
         panel.on_trans_hotkey_picked(move |kind, value| {
             if let Some(p) = panel_tpick.upgrade() {
                 if kind == "mod" {
-                    p.set_trans_hk_mod(value);
+                    p.set_trans_hk_mod(value.clone());
+                    if app_core::is_no_modifier(value.as_str())
+                        && !app_core::is_safe_single_key(p.get_trans_hk_key().as_str())
+                    {
+                        p.set_trans_hk_key("F1".into());
+                    }
                 } else {
                     p.set_trans_hk_key(value);
                 }
@@ -3485,6 +3718,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(p) = panel_tapply.upgrade() else { return };
             let m = p.get_trans_hk_mod().to_string();
             let k = p.get_trans_hk_key().to_string();
+            let display = app_core::format_shortcut(&m, &k);
             if let Err(e) = app_core::update_translate_hotkey(&m, &k) {
                 p.set_status_text(
                     if app_core::is_en() {
@@ -3497,15 +3731,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 p.set_status_visible(true);
                 return;
             }
-            let _ = core_tapply.save_setting("translate-hk-mod", &m);
-            let _ = core_tapply.save_setting("translate-hk-key", &k);
-            p.set_trans_hk_active_mod(m.clone().into());
-            p.set_trans_hk_active_key(k.clone().into());
+            if !ui_test_active() {
+                let _ = core_tapply.save_setting("translate-hk-mod", &m);
+                let _ = core_tapply.save_setting("translate-hk-key", &k);
+            }
+            p.set_trans_hk_active_mod(m.into());
+            p.set_trans_hk_active_key(k.into());
             p.set_status_text(
                 if app_core::is_en() {
-                    format!("Translate shortcut {m}+{k} active.")
+                    format!("Translate shortcut {display} active.")
                 } else {
-                    format!("Pintasan Translate {m}+{k} aktif.")
+                    format!("Pintasan Translate {display} aktif.")
                 }
                 .into(),
             );
@@ -3570,6 +3806,75 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             if let Some(b) = bubble_lang.upgrade() {
                 b.set_translate_lang(s.into());
+            }
+        });
+
+        let core_tmode = core.clone();
+        let panel_tmode = panel.as_weak();
+        let mode_state_cb = trans_mode_state.clone();
+        panel.on_translate_mode_selected(move |mode| {
+            let m = if mode == "vision" { "vision" } else { "fast_ocr" };
+            *mode_state_cb.borrow_mut() = m.to_string();
+            if !ui_test_active() {
+                let _ = core_tmode.save_setting("translate-mode", m);
+            }
+            if let Some(p) = panel_tmode.upgrade() {
+                p.set_translate_mode(m.into());
+                p.set_status_text(
+                    if m == "vision" {
+                        app_core::tr(
+                            "Mode translate: Vision AI (akurat gambar penuh).",
+                            "Translate mode: Vision AI (full image accuracy).",
+                        )
+                    } else {
+                        app_core::tr(
+                            "Mode translate: OCR Cepat (instan + fallback Vision).",
+                            "Translate mode: Fast OCR (instant + Vision fallback).",
+                        )
+                    }
+                    .into(),
+                );
+                p.set_status_visible(true);
+                let weak = p.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_secs(3), move || {
+                    if let Some(p) = weak.upgrade() {
+                        p.set_status_visible(false);
+                    }
+                });
+            }
+        });
+
+        let core_treason = core.clone();
+        let panel_treason = panel.as_weak();
+        let reason_state_cb = trans_reasoning_state.clone();
+        panel.on_translate_reasoning_selected(move |enabled| {
+            reason_state_cb.set(enabled);
+            if !ui_test_active() {
+                let _ = core_treason.save_setting("translate-reasoning", if enabled { "1" } else { "0" });
+            }
+            if let Some(p) = panel_treason.upgrade() {
+                p.set_translate_reasoning(enabled);
+                p.set_status_text(
+                    if enabled {
+                        app_core::tr(
+                            "Translate AI: Reasoning (mendalam).",
+                            "Translate AI: Reasoning (deep).",
+                        )
+                    } else {
+                        app_core::tr(
+                            "Translate AI: Cepat (tanpa reasoning).",
+                            "Translate AI: Fast (no reasoning).",
+                        )
+                    }
+                    .into(),
+                );
+                p.set_status_visible(true);
+                let weak = p.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_secs(3), move || {
+                    if let Some(p) = weak.upgrade() {
+                        p.set_status_visible(false);
+                    }
+                });
             }
         });
 
@@ -4020,46 +4325,18 @@ fn main() -> Result<(), slint::PlatformError> {
         let collapse_state = bubble_drag_state.clone();
         let collapse_timer = bubble_drag_timer.clone();
         hud.on_collapse_requested(move || {
-            // The old webview resized the same window down to 92x92 at the
-            // HUD's current top-left and then snapped to the nearest edge.
-            // Recreate that with the two native windows: position first, snap
-            // while still hidden, then show so there is no visible jump.
-            *collapse_state.borrow_mut() = None;
-            collapse_timer.stop();
-
-            if let Some(b) = weak_bubble.upgrade() {
-                if b.get_translate_visible() {
-                    collapse_bubble_translate(&b);
-                }
-            }
-
-            let edge = if let (Some(hud_hwnd), Some(bubble_hwnd)) = (
-                win32::find_largest_window_by_title("Mini Assistant HUD"),
-                win32::find_window_by_title("Mini Assistant Bubble"),
-            ) {
-                win32::position_bubble_from_hud(bubble_hwnd, hud_hwnd);
-                win32::snap_window_to_edge(bubble_hwnd)
-            } else {
-                None
+            let (Some(h), Some(b)) = (weak_hud.upgrade(), weak_bubble.upgrade()) else {
+                return;
             };
-            let edge = edge.unwrap_or(win32::ScreenEdge::Bottom);
-
-            if let Some(b) = weak_bubble.upgrade() {
-                b.set_held(false);
-                b.set_dragging(false);
-                b.set_edge(SharedString::from(edge.as_str()));
-                set_bubble_idle(&b, &collapse_sprites, 0);
-                let _ = b.show();
-                b.window().request_redraw();
-            }
-            if let Some(h) = weak_hud.upgrade() {
-                let _ = h.hide();
-            }
-            if let Some(p) = weak_panel.upgrade() {
-                p.set_panel_visible(false);
-                let _ = p.hide();
-            }
-            schedule_trim_working_set();
+            let p_opt = weak_panel.upgrade();
+            collapse_hud_to_bubble(
+                &h,
+                &b,
+                p_opt.as_ref(),
+                &collapse_sprites,
+                &collapse_state,
+                &collapse_timer,
+            );
         });
 
         let weak_hud = hud.as_weak();
@@ -4068,20 +4345,27 @@ fn main() -> Result<(), slint::PlatformError> {
         let core_open = core.clone();
         hud.on_open_control_panel(move || {
             stop_singing_global(true);
+            let mut panel_shown = false;
             if let Some(p) = weak_panel.upgrade() {
+                p.set_close_modal_open(false);
                 p.set_panel_visible(true);
-                let _ = p.show();
-                if p.get_active_tab() == 1 {
-                    let _ = refresh_vault_accounts(&core_open, &p);
+                panel_shown = p.show().is_ok();
+                if panel_shown {
+                    raise_panel_window();
+                    if p.get_active_tab() == 1 {
+                        let _ = refresh_vault_accounts(&core_open, &p);
+                    }
                 }
             }
-            if let Some(h) = weak_hud.upgrade() {
-                let _ = h.hide();
+            // Only hide HUD/Bubble once MainPanel actually showed cleanly.
+            if panel_shown {
+                if let Some(h) = weak_hud.upgrade() {
+                    let _ = h.hide();
+                }
+                if let Some(b) = weak_bubble.upgrade() {
+                    let _ = b.hide();
+                }
             }
-            if let Some(b) = weak_bubble.upgrade() {
-                let _ = b.hide();
-            }
-            schedule_trim_working_set();
         });
 
         let weak_hud = hud.as_weak();
@@ -4452,7 +4736,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 text: prompt.clone(),
                 files: Vec::new(),
             });
-            let history = build_history(&turns_send.borrow());
+            let history = build_history(&turns_send.borrow(), !pending_paths.is_empty());
             dlog!(
                 "[topic] kirim {} giliran + {} lampiran ke '{topic}'",
                 history.len(),
@@ -4556,7 +4840,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .find(|p| p.label == model_retry.borrow().as_str())
                 .map(|p| p.default_model.clone())
                 .unwrap_or_else(|| "deepseek-chat".to_string());
-            let req = app_core::ChatRequest::new(build_history(&turns_retry.borrow()))
+            let req = app_core::ChatRequest::new(build_history(&turns_retry.borrow(), false))
                 .model(model_id)
                 .with_reasoning_and_search();
             *rx_retry.borrow_mut() = Some(core_retry.chat_stream(req));
@@ -4741,10 +5025,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             }
             h.window().request_redraw();
-            slint::Timer::single_shot(
-                std::time::Duration::from_millis(300),
-                win32::trim_working_set,
-            );
+            schedule_trim_working_set();
         });
 
         let weak_remove = hud.as_weak();
@@ -5173,7 +5454,7 @@ fn main() -> Result<(), slint::PlatformError> {
         );
     }
 
-    // Global hotkeys: Alt+Q brings the HUD forward; Alt+T translates the active screen into the bubble.
+    // Global hotkeys: Alt+Q toggles HUD <-> Bubble; translate hotkey runs fast OCR/Vision into the bubble.
     let _hotkey_pump = slint::Timer::default();
     {
         let hud_hk = hud.as_weak();
@@ -5184,14 +5465,19 @@ fn main() -> Result<(), slint::PlatformError> {
         let bubble_trans = bubble.as_weak();
         let core_trans = core.clone();
         let lang_trans = trans_lang_state.clone();
+        let mode_trans = trans_mode_state.clone();
+        let reason_trans = trans_reasoning_state.clone();
         let trans_rx_hk = trans_stream_rx.clone();
         let trans_buf_hk = trans_stream_buf.clone();
         let trans_deadline_hk = trans_deadline.clone();
         let answer_hk = answer_in_bubble.clone();
         let prov_trans = provider_map.clone();
+        let hk_sprites = bubble_sprites.clone();
+        let hk_drag_state = bubble_drag_state.clone();
+        let hk_drag_timer = bubble_drag_timer.clone();
         _hotkey_pump.start(
             slint::TimerMode::Repeated,
-            std::time::Duration::from_millis(120),
+            std::time::Duration::from_millis(30),
             move || {
                 let mut do_summon = false;
                 while hotkey_rx.try_recv().is_ok() {
@@ -5199,20 +5485,49 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 if do_summon {
                     stop_singing_global(true);
-                    dlog!("[test] summon");
+                    dlog!("[test] summon toggle");
                     answer_hk.set(false);
                     *trans_rx_hk.borrow_mut() = None;
                     *trans_deadline_hk.borrow_mut() = None;
-                    if let Some(b) = bubble_hk.upgrade() {
-                        collapse_bubble_translate(&b);
-                        let _ = b.hide();
-                    }
-                    if let Some(h) = hud_hk.upgrade() {
-                        let _ = h.show();
-                    }
-                    if let Some(p) = panel_hk.upgrade() {
-                        p.set_panel_visible(false);
-                        let _ = p.hide();
+                    if let (Some(h), Some(b)) = (hud_hk.upgrade(), bubble_hk.upgrade()) {
+                        let p_opt = panel_hk.upgrade();
+                        if h.window().is_visible() {
+                            // True toggle: minimize HUD back into Bubble instead of hiding/exiting.
+                            collapse_hud_to_bubble(
+                                &h,
+                                &b,
+                                p_opt.as_ref(),
+                                &hk_sprites,
+                                &hk_drag_state,
+                                &hk_drag_timer,
+                            );
+                        } else {
+                            // Show HUD FIRST before hiding Bubble/Panel so visible count never hits zero.
+                            let bubble_was_visible = b.window().is_visible();
+                            if bubble_was_visible {
+                                if let (Some(b_hwnd), Some(h_hwnd)) = (
+                                    win32::find_window_by_title("Mini Assistant Bubble"),
+                                    win32::find_window_by_title("Mini Assistant HUD"),
+                                ) {
+                                    win32::place_hud_from_bubble(h_hwnd, b_hwnd);
+                                }
+                            }
+                            if h.show().is_ok() {
+                                if let Some(h_hwnd) =
+                                    win32::find_largest_window_by_title("Mini Assistant HUD")
+                                {
+                                    win32::bring_window_to_front(h_hwnd, true);
+                                }
+                                scroll_chat_to_bottom_deferred(&h);
+                                h.window().request_redraw();
+                                collapse_bubble_translate(&b);
+                                let _ = b.hide();
+                                if let Some(p) = p_opt {
+                                    p.set_panel_visible(false);
+                                    let _ = p.hide();
+                                }
+                            }
+                        }
                     }
                 }
                 let mut do_translate = false;
@@ -5229,12 +5544,16 @@ fn main() -> Result<(), slint::PlatformError> {
                         bubble_trans.upgrade(),
                     ) {
                         let lang = lang_trans.borrow().clone();
+                        let mode = mode_trans.borrow().clone();
+                        let use_reasoning = reason_trans.get();
                         trigger_bubble_translate(
                             &core_trans,
                             &h,
                             &p,
                             &b,
                             &lang,
+                            &mode,
+                            use_reasoning,
                             &trans_rx_hk,
                             &trans_buf_hk,
                             &trans_deadline_hk,
@@ -5567,6 +5886,19 @@ fn main() -> Result<(), slint::PlatformError> {
                                     Ok(app_core::ChatEvent::Delta(d)) => {
                                         trans_buf_slot.borrow_mut().push_str(&d);
                                         trans_dirty = true;
+                                    }
+                                    Ok(app_core::ChatEvent::Reasoning(_)) => {
+                                        if trans_buf_slot.borrow().is_empty() {
+                                            if let Some(b) = bubble_pump.upgrade() {
+                                                b.set_loading_label(
+                                                    app_core::tr(
+                                                        "Menalar terjemahan...",
+                                                        "Reasoning translation...",
+                                                    )
+                                                    .into(),
+                                                );
+                                            }
+                                        }
                                     }
                                     Ok(app_core::ChatEvent::Done(_)) => {
                                         trans_done = true;
@@ -6040,10 +6372,11 @@ fn main() -> Result<(), slint::PlatformError> {
     // the initial DWM composition) once the first frames have landed. Without
     // this, the idle process sits near the 40 MB ceiling before the user has
     // even opened the file picker.
-    slint::Timer::single_shot(
-        std::time::Duration::from_secs(2),
-        win32::trim_working_set,
-    );
+    slint::Timer::single_shot(std::time::Duration::from_secs(2), || {
+        if win32::memory_load_percent().unwrap_or(0) < 85 {
+            win32::trim_working_set();
+        }
+    });
 
     #[cfg(feature = "dev-tools")]
     {
@@ -6465,7 +6798,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     }
 
-    slint::run_event_loop()?;
+    slint::run_event_loop_until_quit()?;
     Ok(())
 }
 
@@ -7603,6 +7936,58 @@ fn schedule_ui_interaction_tests(
                             "Settings Auto-Sync Browser Sessions toggle updates cleanly",
                             &mut st.failures,
                         );
+
+                        // Stage 11i: Window lifecycle stability (HUD <-> Bubble <-> Control Panel),
+                        // one-key translate shortcut (None -> F1), and Fast OCR / Vision AI mode switch
+                        let orig_tmod = panel.get_trans_hk_mod();
+                        let orig_tkey = panel.get_trans_hk_key();
+                        let orig_tmode = panel.get_translate_mode();
+                        let orig_treason = panel.get_translate_reasoning();
+
+                        panel.invoke_request_hud();
+                        let hud_from_panel = hud.window().is_visible() && !panel.window().is_visible();
+                        hud.invoke_collapse_requested();
+                        let bubble_from_hud = bubble.window().is_visible() && !hud.window().is_visible();
+                        bubble.invoke_expand_requested();
+                        let hud_from_bubble = hud.window().is_visible() && !bubble.window().is_visible();
+                        hud.invoke_open_control_panel();
+                        let panel_from_hud = panel.window().is_visible() && !hud.window().is_visible();
+
+                        panel.invoke_trans_hotkey_picked("mod".into(), "None".into());
+                        let one_key_auto = panel.get_trans_hk_mod() == "None"
+                            && app_core::is_safe_single_key(panel.get_trans_hk_key().as_str())
+                            && app_core::format_shortcut(
+                                panel.get_trans_hk_mod().as_str(),
+                                panel.get_trans_hk_key().as_str(),
+                            ) == panel.get_trans_hk_key().as_str();
+                        panel.invoke_trans_hotkey_picked("mod".into(), orig_tmod);
+                        panel.invoke_trans_hotkey_picked("key".into(), orig_tkey);
+
+                        panel.invoke_translate_mode_selected("vision".into());
+                        let mode_vision = panel.get_translate_mode() == "vision";
+                        panel.invoke_translate_mode_selected("fast_ocr".into());
+                        let mode_ocr = panel.get_translate_mode() == "fast_ocr";
+                        panel.invoke_translate_mode_selected(orig_tmode);
+
+                        panel.invoke_translate_reasoning_selected(true);
+                        let reason_on = panel.get_translate_reasoning();
+                        panel.invoke_translate_reasoning_selected(false);
+                        let reason_off = !panel.get_translate_reasoning();
+                        panel.invoke_translate_reasoning_selected(orig_treason);
+
+                        check(
+                            hud_from_panel
+                                && bubble_from_hud
+                                && hud_from_bubble
+                                && panel_from_hud
+                                && one_key_auto
+                                && mode_vision
+                                && mode_ocr
+                                && reason_on
+                                && reason_off,
+                            "Window lifecycle transitions stay alive, 1-key translate shortcut auto-picks safe key, and OCR/Vision + AI mode toggle cleanly",
+                            &mut st.failures,
+                        );
                     }
 
                     let fail_count = st.failures.len();
@@ -7631,7 +8016,36 @@ fn schedule_ui_interaction_tests(
 
 #[cfg(test)]
 mod tests {
-    use super::{trim_turns, translate_timeout_duration, translate_user_prompt, Turn};
+    use super::{build_history, trim_turns, translate_timeout_duration, translate_user_prompt, Turn};
+
+    #[test]
+    fn build_history_isolates_new_attachments_from_older_turns() {
+        let turns_with_new = vec![
+            Turn { role: "user".into(), text: "SS 1".into(), files: vec!["f1".into()] },
+            Turn { role: "assistant".into(), text: "Jawab 1".into(), files: Vec::new() },
+            Turn { role: "user".into(), text: "SS 2".into(), files: vec!["f2".into()] },
+            Turn { role: "assistant".into(), text: "Jawab 2".into(), files: Vec::new() },
+            Turn { role: "user".into(), text: "SS 3 baru".into(), files: Vec::new() },
+        ];
+        let h_new = build_history(&turns_with_new, true);
+        // index 0 is system persona
+        assert!(h_new[1].content.as_str().unwrap().contains("Lampiran giliran sebelumnya: 1 file"));
+        assert!(h_new[3].content.as_str().unwrap().contains("Lampiran giliran sebelumnya: 1 file"));
+        assert!(h_new[5].content.as_str().unwrap().contains("gambar/file BARU"));
+
+        let turns_followup = vec![
+            Turn { role: "user".into(), text: "SS 1".into(), files: vec!["f1".into()] },
+            Turn { role: "assistant".into(), text: "Jawab 1".into(), files: Vec::new() },
+            Turn { role: "user".into(), text: "SS 2".into(), files: vec!["f2".into()] },
+            Turn { role: "assistant".into(), text: "Jawab 2".into(), files: Vec::new() },
+            Turn { role: "user".into(), text: "Lanjut jelasin SS 2".into(), files: Vec::new() },
+        ];
+        let h_follow = build_history(&turns_followup, false);
+        assert!(h_follow[1].content.as_str().unwrap().contains("Lampiran giliran sebelumnya: 1 file"));
+        let arr = h_follow[3].content.as_array().expect("latest file turn keeps file part");
+        assert_eq!(arr[1]["file"]["file_id"], "f2");
+        assert!(!h_follow[5].content.as_str().unwrap().contains("gambar/file BARU"));
+    }
 
     fn turn(role: &str, text: &str) -> Turn {
         Turn { role: role.to_string(), text: text.to_string(), files: Vec::new() }

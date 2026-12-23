@@ -106,6 +106,7 @@ pub async fn start_embedded(cfg: config::Config) -> anyhow::Result<EmbeddedServe
 
     let shutdown_tx = state.shutdown_tx.clone();
     let shutdown_rx = state.shutdown_tx.subscribe();
+    let state_cleanup = state.clone();
     let app = build_router(state);
 
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
@@ -116,6 +117,7 @@ pub async fn start_embedded(cfg: config::Config) -> anyhow::Result<EmbeddedServe
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(await_shutdown(shutdown_rx))
             .await;
+        state_cleanup.cleanup_warm_sessions().await;
     });
 
     Ok(EmbeddedServer {
@@ -151,6 +153,7 @@ pub async fn run_standalone() -> anyhow::Result<()> {
     }
 
     let shutdown_rx = state.shutdown_tx.subscribe();
+    let state_cleanup = state.clone();
     let app = build_router(state);
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -167,6 +170,7 @@ pub async fn run_standalone() -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(await_shutdown(shutdown_rx))
         .await?;
+    state_cleanup.cleanup_warm_sessions().await;
     Ok(())
 }
 

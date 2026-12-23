@@ -131,36 +131,113 @@ pub(crate) fn cooldown_secs_for(msg: &str) -> u64 {
     30
 }
 
-/// Everything that has to succeed before the first token can flow.
-async fn build(
-    st: &AppState,
-    acc: &Account,
-    body: &Value,
-) -> Result<(ByteStream, String, String, String), AppError> {
-    let prepared = convert::prepare(body, &st.ds, acc, &st.cfg.default_model).await?;
-    let prompt_text = prepared.prompt.clone();
-    let model = prepared.model.clone();
-    let session_id = st.session_id(acc).await?;
+/// Returns `true` if any message content contains an `image_url` part that
+/// still requires uploading before completion can be sent.
+fn has_pending_media(body: &Value) -> bool {
+    let Some(messages) = body.get("messages").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    messages.iter().any(|msg| {
+        msg.get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    p.get("type")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t == "image_url")
+                })
+            })
+    })
+}
 
-    let upstream_body = json!({
+fn make_completion_body(
+    session_id: &str,
+    prepared: &convert::Prepared,
+) -> Value {
+    json!({
         "chat_session_id": session_id,
         "parent_message_id": Value::Null,
         "prompt": prepared.prompt,
         "ref_file_ids": prepared.ref_file_ids,
         "thinking_enabled": prepared.thinking,
         "search_enabled": prepared.search,
-    });
+    })
+}
 
-    let upstream = match st.ds.completion(acc, &upstream_body).await {
-        Ok(u) => u,
-        Err(e) => {
-            // The session already exists upstream; without this it would show up
-            // in the account's web history forever.
-            if st.cfg.delete_session && !st.cfg.reuse_session {
-                if let Err(de) = st.ds.delete_session(acc, &session_id).await {
-                    tracing::debug!("cleanup after failed completion: {de}");
+async fn cleanup_session_if_needed(st: &AppState, acc: &Account, session_id: &str) {
+    if st.cfg.delete_session && !st.cfg.reuse_session {
+        if let Err(de) = st.ds.delete_session(acc, session_id).await {
+            tracing::debug!("cleanup after failed completion: {de}");
+        }
+    }
+}
+
+/// Everything that has to succeed before the first token can flow.
+async fn build(
+    st: &AppState,
+    acc: &Account,
+    body: &Value,
+) -> Result<(ByteStream, String, String, String), AppError> {
+    if !has_pending_media(body) {
+        // Fast text path: prepare prompt locally, try warm (session + PoW) first (0ms pre-flight).
+        let prepared = convert::prepare(body, &st.ds, acc, &st.cfg.default_model).await?;
+        let prompt_text = prepared.prompt.clone();
+        let model = prepared.model.clone();
+
+        if let Some(warm) = st.take_warm_completion(&acc.name).await {
+            let upstream_body = make_completion_body(&warm.session_id, &prepared);
+            match st
+                .ds
+                .completion_with_pow(acc, &upstream_body, warm.pow_header)
+                .await
+            {
+                Ok(u) => return Ok((u, prompt_text, model, warm.session_id)),
+                Err(e) => {
+                    tracing::debug!("warm completion missed for {}: {e}", acc.name);
+                    cleanup_session_if_needed(st, acc, &warm.session_id).await;
                 }
             }
+        }
+
+        // Parallel cold path: create session and solve PoW concurrently (saves 1 RTT).
+        let (session_id, pow) = tokio::try_join!(st.session_id(acc), async {
+            st.ds
+                .pow_header(acc, &st.cfg.completion_path)
+                .await
+                .map_err(AppError::from)
+        })?;
+        let upstream_body = make_completion_body(&session_id, &prepared);
+        let upstream = match st.ds.completion_with_pow(acc, &upstream_body, pow).await {
+            Ok(u) => u,
+            Err(e) => {
+                cleanup_session_if_needed(st, acc, &session_id).await;
+                return Err(e.into());
+            }
+        };
+        return Ok((upstream, prompt_text, model, session_id));
+    }
+
+    // Attachment path: overlap image upload/OCR polling with session creation and completion PoW.
+    let (prepared, session_id, pow) = tokio::try_join!(
+        async {
+            convert::prepare(body, &st.ds, acc, &st.cfg.default_model).await
+        },
+        st.session_id(acc),
+        async {
+            st.ds
+                .pow_header(acc, &st.cfg.completion_path)
+                .await
+                .map_err(AppError::from)
+        }
+    )?;
+    let prompt_text = prepared.prompt.clone();
+    let model = prepared.model.clone();
+    let upstream_body = make_completion_body(&session_id, &prepared);
+
+    let upstream = match st.ds.completion_with_pow(acc, &upstream_body, pow).await {
+        Ok(u) => u,
+        Err(e) => {
+            cleanup_session_if_needed(st, acc, &session_id).await;
             return Err(e.into());
         }
     };
@@ -362,6 +439,7 @@ pub async fn chat_completions(
                 match prime_stream(upstream).await {
                     Ok(primed) => {
                         acc.clear_error();
+                        st.schedule_warm_completion(acc.clone());
                         let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
                         let created = now_secs();
                         return Ok(if want_stream {
@@ -1157,6 +1235,8 @@ mod tests {
             pool,
             ds,
             sessions: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            warm_completions: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            warming_accounts: tokio::sync::Mutex::new(std::collections::HashSet::new()),
             shutdown_tx,
         })
     }
@@ -1222,5 +1302,113 @@ mod tests {
         assert_eq!(limit_json["choices"][0]["message"]["content"], "OK from Edge");
         assert!(!st1.pool.snapshot()[0].cooldown_ok());
         assert!(st1.pool.snapshot()[1].cooldown_ok());
+    }
+
+    #[tokio::test]
+    async fn warm_completion_reuses_session_and_skips_preflight_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let session_hits = Arc::new(AtomicUsize::new(0));
+        let pow_hits = Arc::new(AtomicUsize::new(0));
+        let seen_sid = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let hits_at_completion = Arc::new(AtomicUsize::new(usize::MAX));
+        let s_hits = session_hits.clone();
+        let s_hits_c = session_hits.clone();
+        let p_hits = pow_hits.clone();
+        let sid_c = seen_sid.clone();
+        let hac_c = hits_at_completion.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/v0/chat_session/create",
+                post(move || {
+                    let s_hits = s_hits.clone();
+                    async move {
+                        s_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"code":0,"data":{"biz_data":{"chat_session":{"id":"sid-cold"}}}}))
+                    }
+                }),
+            )
+            .route(
+                "/api/v0/chat/create_pow_challenge",
+                post(move || {
+                    let p_hits = p_hits.clone();
+                    async move {
+                        p_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"code":0,"data":{"biz_data":{"challenge":{}}}}))
+                    }
+                }),
+            )
+            .route(
+                "/api/v0/chat/completion",
+                post(move |Json(body): Json<Value>| {
+                    let s_hits_c = s_hits_c.clone();
+                    let sid_c = sid_c.clone();
+                    let hac_c = hac_c.clone();
+                    async move {
+                        hac_c.store(s_hits_c.load(Ordering::SeqCst), Ordering::SeqCst);
+                        *sid_c.lock().await = body["chat_session_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        let sse = concat!(
+                            "data: {\"v\":{\"response\":{\"fragments\":[{\"type\":\"RESPONSE\",\"content\":\"FAST\"}]}}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            sse,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/v0/chat_session/delete",
+                post(|| async { Json(json!({"code":0})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let st = mock_state(format!("http://{addr}"), "tok-chrome-ok");
+        // Expired warm entry must be rejected by take_warm_completion.
+        st.warm_completions.lock().await.insert(
+            "chrome:Default".into(),
+            crate::state::WarmCompletion {
+                session_id: "sid-stale".into(),
+                pow_header: Some("stale".into()),
+                created_at: std::time::Instant::now() - std::time::Duration::from_secs(300),
+                pow_expire_at_ms: 0,
+            },
+        );
+        assert!(st.take_warm_completion("chrome:Default").await.is_none());
+
+        // Fresh warm entry must satisfy completion with 0 session/pow calls prior to completion.
+        st.warm_completions.lock().await.insert(
+            "chrome:Default".into(),
+            crate::state::WarmCompletion {
+                session_id: "sid-warm".into(),
+                pow_header: Some("warm-pow".into()),
+                created_at: std::time::Instant::now(),
+                pow_expire_at_ms: 0,
+            },
+        );
+        let req = json!({
+            "model": "deepseek-chat",
+            "stream": false,
+            "messages": [{"role": "user", "content": "translate hello"}]
+        });
+        let res = chat_completions(State(st.clone()), HeaderMap::new(), Ok(Json(req)))
+            .await
+            .expect("warm completion succeeds");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(parsed["choices"][0]["message"]["content"], "FAST");
+        assert_eq!(seen_sid.lock().await.as_str(), "sid-warm");
+        assert_eq!(hits_at_completion.load(Ordering::SeqCst), 0);
+        assert_eq!(pow_hits.load(Ordering::SeqCst), 0);
     }
 }

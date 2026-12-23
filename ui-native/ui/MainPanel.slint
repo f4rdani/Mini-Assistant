@@ -876,6 +876,8 @@ export component MainPanel inherits Window {
     callback trans-hotkey-apply;
     callback trans-hotkey-reset;
     callback translate-lang-selected(lang: string);
+    callback translate-mode-selected(mode: string);
+    callback translate-reasoning-selected(enabled: bool);
     callback app-lang-selected(lang: string);
     // Empty prompt = reset to the built-in default.
     callback translate-prompt-saved(prompt: string);
@@ -937,6 +939,8 @@ export component MainPanel inherits Window {
     in-out property <string> trans-hk-active-mod: "Alt";
     in-out property <string> trans-hk-active-key: "T";
     in-out property <string> translate-lang: "Indonesia";
+    in-out property <string> translate-mode: "fast_ocr";
+    in-out property <bool> translate-reasoning: false;
     in property <[string]> translate-langs: ["Indonesia", "English", "Jepang", "Mandarin", "Korea", "Arab", "Spanyol", "Prancis", "Jerman"];
     in-out property <int> hk-menu: 0;   // 0 closed, 1 mod, 2 key, 3 trans-mod, 4 trans-key, 5 trans-lang
 
@@ -2661,17 +2665,17 @@ export component MainPanel inherits Window {
                 ShortcutRow {
                     x: 20px; y: 54px;
                     width: parent.width - 40px;
-                    key1: root.hk-active-mod;
-                    key2: root.hk-active-key;
+                    key1: root.hk-active-mod == "None" || root.hk-active-mod == "" ? root.hk-active-key : root.hk-active-mod;
+                    key2: root.hk-active-mod == "None" || root.hk-active-mod == "" ? "" : root.hk-active-key;
                     detail-x: 170px;
                     title: I18n.t("Toggle HUD (Global Hotkey)", "Toggle HUD (Global Hotkey)");
-                    hint: I18n.t("Buka/tutup HUD di atas game secara instan.", "Instantly show/hide the HUD overlay above games.");
+                    hint: I18n.t("Buka/minimize HUD di atas game secara instan.", "Instantly show/minimize the HUD overlay above games.");
                 }
                 ShortcutRow {
                     x: 20px; y: 126px;
                     width: parent.width - 40px;
-                    key1: root.trans-hk-active-mod;
-                    key2: root.trans-hk-active-key;
+                    key1: root.trans-hk-active-mod == "None" || root.trans-hk-active-mod == "" ? root.trans-hk-active-key : root.trans-hk-active-mod;
+                    key2: root.trans-hk-active-mod == "None" || root.trans-hk-active-mod == "" ? "" : root.trans-hk-active-key;
                     detail-x: 170px;
                     title: I18n.t("Terjemahkan Layar (Bubble Maskot)", "Translate Screen (Mascot Bubble)");
                     hint: I18n.t("Jepret layar & tampilkan terjemahan (", "Capture screen & show translation (") + root.translate-lang + I18n.t(") di samping GIF Aemeath.", ") beside the Aemeath sprite.");
@@ -2765,7 +2769,7 @@ export component MainPanel inherits Window {
                     Text {
                         x: 12px; y: 0;
                         width: parent.width - 36px; height: 40px;
-                        text: root.hk-mod;
+                        text: root.hk-mod == "None" ? I18n.t("Tanpa (1 Tombol)", "None (1-Key)") : root.hk-mod;
                         color: Tokens.text-main;
                         font-family: Tokens.font-sans;
                         font-size: Tokens.panel-font-min;
@@ -2843,8 +2847,10 @@ export component MainPanel inherits Window {
                         spacing: 6px;
                         alignment: start;
 
-                        KeyCap { label: root.hk-active-mod; }
-                        Text {
+                        if root.hk-active-mod != "None" && root.hk-active-mod != "" : KeyCap {
+                            label: root.hk-active-mod;
+                        }
+                        if root.hk-active-mod != "None" && root.hk-active-mod != "" : Text {
                             height: 24px;
                             text: "+";
                             color: Tokens.text-muted;
@@ -2929,7 +2935,7 @@ export component MainPanel inherits Window {
                     Text {
                         x: 12px; y: 0;
                         width: parent.width - 36px; height: 40px;
-                        text: root.trans-hk-mod;
+                        text: root.trans-hk-mod == "None" ? I18n.t("Tanpa (1 Tombol)", "None (1-Key)") : root.trans-hk-mod;
                         color: Tokens.text-main;
                         font-family: Tokens.font-sans;
                         font-size: Tokens.panel-font-min;
@@ -3045,8 +3051,10 @@ export component MainPanel inherits Window {
                         spacing: 6px;
                         alignment: start;
 
-                        KeyCap { label: root.trans-hk-active-mod; }
-                        Text {
+                        if root.trans-hk-active-mod != "None" && root.trans-hk-active-mod != "" : KeyCap {
+                            label: root.trans-hk-active-mod;
+                        }
+                        if root.trans-hk-active-mod != "None" && root.trans-hk-active-mod != "" : Text {
                             height: 24px;
                             text: "+";
                             color: Tokens.text-muted;
@@ -3076,6 +3084,74 @@ export component MainPanel inherits Window {
                     }
                 }
 
+                Text {
+                    x: 20px + (col-w + 14px) * 2; y: 174px;
+                    text: I18n.t("Mode Kecepatan", "Speed Mode");
+                    color: Tokens.text-main;
+                    font-family: Tokens.font-display;
+                    font-size: Tokens.panel-font-md;
+                    font-weight: 700;
+                }
+                Rectangle {
+                    x: 20px + (col-w + 14px) * 2; y: 202px;
+                    width: col-w; height: 40px;
+                    background: #0E1422;
+                    border-width: 1px;
+                    border-color: Tokens.border-subtle;
+                    border-radius: 6px;
+                    clip: true;
+
+                    HorizontalLayout {
+                        x: 3px; y: 3px;
+                        width: parent.width - 6px;
+                        height: 34px;
+                        spacing: 3px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 4px;
+                            background: root.translate-mode != "vision" ? #3CE8FF26 : #00000000;
+                            border-width: root.translate-mode != "vision" ? 1px : 0px;
+                            border-color: Tokens.halo-cyan;
+                            Text {
+                                width: parent.width; height: parent.height;
+                                text: I18n.t("OCR Cepat", "Fast OCR");
+                                color: root.translate-mode != "vision" ? Tokens.halo-cyan : Tokens.text-muted;
+                                font-family: Tokens.font-sans-bold;
+                                font-size: Tokens.panel-font-min;
+                                font-weight: root.translate-mode != "vision" ? 700 : 400;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.translate-mode-selected("fast_ocr"); }
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 4px;
+                            background: root.translate-mode == "vision" ? #FF8FB126 : #00000000;
+                            border-width: root.translate-mode == "vision" ? 1px : 0px;
+                            border-color: Tokens.aemeath-pink;
+                            Text {
+                                width: parent.width; height: parent.height;
+                                text: "Vision AI";
+                                color: root.translate-mode == "vision" ? Tokens.aemeath-pink : Tokens.text-muted;
+                                font-family: Tokens.font-sans-bold;
+                                font-size: Tokens.panel-font-min;
+                                font-weight: root.translate-mode == "vision" ? 700 : 400;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.translate-mode-selected("vision"); }
+                            }
+                        }
+                    }
+                }
+
                 Rectangle {
                     x: 20px; y: 256px;
                     width: parent.width - 40px; height: 1px;
@@ -3097,6 +3173,78 @@ export component MainPanel inherits Window {
                     icon-size: 14px;
                     label: "Reset (Alt+T)";
                     clicked => { root.trans-hotkey-reset(); }
+                }
+
+                // AI Mode segmented toggle (Fast vs Reasoning) for screen translation.
+                Rectangle {
+                    x: 416px; y: 268px;
+                    width: parent.width - 436px; height: 38px;
+                    background: #0E1422;
+                    border-width: 1px;
+                    border-color: Tokens.border-subtle;
+                    border-radius: 6px;
+                    clip: true;
+
+                    HorizontalLayout {
+                        x: 6px; y: 3px;
+                        width: parent.width - 12px;
+                        height: 32px;
+                        spacing: 4px;
+
+                        Text {
+                            width: 72px;
+                            height: 32px;
+                            text: "AI Mode";
+                            color: Tokens.text-muted;
+                            font-family: Tokens.font-display;
+                            font-size: Tokens.panel-font-min;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 4px;
+                            background: !root.translate-reasoning ? #3CE8FF26 : #00000000;
+                            border-width: !root.translate-reasoning ? 1px : 0px;
+                            border-color: Tokens.halo-cyan;
+                            Text {
+                                width: parent.width; height: parent.height;
+                                text: I18n.t("Cepat", "Fast");
+                                color: !root.translate-reasoning ? Tokens.halo-cyan : Tokens.text-muted;
+                                font-family: Tokens.font-sans-bold;
+                                font-size: Tokens.panel-font-min;
+                                font-weight: !root.translate-reasoning ? 700 : 400;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.translate-reasoning-selected(false); }
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 4px;
+                            background: root.translate-reasoning ? #FF8FB126 : #00000000;
+                            border-width: root.translate-reasoning ? 1px : 0px;
+                            border-color: Tokens.aemeath-pink;
+                            Text {
+                                width: parent.width; height: parent.height;
+                                text: "Reasoning";
+                                color: root.translate-reasoning ? Tokens.aemeath-pink : Tokens.text-muted;
+                                font-family: Tokens.font-sans-bold;
+                                font-size: Tokens.panel-font-min;
+                                font-weight: root.translate-reasoning ? 700 : 400;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.translate-reasoning-selected(true); }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3800,7 +3948,7 @@ export component MainPanel inherits Window {
             if root.hk-menu == 1 : Rectangle {
                 x: 20px; y: 248px;
                 width: (parent.width - 56px) / 2;
-                height: 8px + 5 * 34px;
+                height: 8px + 6 * 34px;
                 background: #0E1422;
                 border-width: 1px;
                 border-color: Tokens.border-cyan;
@@ -3808,7 +3956,7 @@ export component MainPanel inherits Window {
                 drop-shadow-blur: 18px;
                 drop-shadow-color: #000000CC;
 
-                for m[i] in ["Alt", "Ctrl", "Shift", "Ctrl+Alt", "Alt+Shift"] : Rectangle {
+                for m[i] in ["None", "Alt", "Ctrl", "Shift", "Ctrl+Alt", "Alt+Shift"] : Rectangle {
                     x: 4px; y: 4px + i * 34px;
                     width: parent.width - 8px; height: 32px;
                     background: root.hk-mod == m ? #3CE8FF1F : #00000000;
@@ -3817,7 +3965,7 @@ export component MainPanel inherits Window {
                     Text {
                         x: 10px; y: 0;
                         height: 32px;
-                        text: m;
+                        text: m == "None" ? I18n.t("Tanpa (1 Tombol)", "None (1-Key)") : m;
                         color: root.hk-mod == m ? Tokens.halo-cyan : Tokens.text-main;
                         font-family: Tokens.font-sans;
                         font-size: Tokens.panel-font-min;
@@ -3834,9 +3982,14 @@ export component MainPanel inherits Window {
 
             // HUD Hotkey Key dropdown
             if root.hk-menu == 2 : Rectangle {
+                property <[string]> keys: root.hk-mod == "None"
+                    ? ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "~", "Insert"]
+                    : ["Q", "E", "X", "C", "V", "Space", "F1", "F2"];
+                property <bool> two-col: root.hk-mod == "None";
+                property <length> cell-w: self.two-col ? (self.width - 12px) / 2 : (self.width - 8px);
                 x: 20px + ((parent.width - 56px) / 2) + 16px; y: 248px;
                 width: (parent.width - 56px) / 2;
-                height: 8px + 6 * 34px;
+                height: 8px + (self.two-col ? 6 : 8) * 34px;
                 background: #0E1422;
                 border-width: 1px;
                 border-color: Tokens.border-cyan;
@@ -3844,9 +3997,10 @@ export component MainPanel inherits Window {
                 drop-shadow-blur: 18px;
                 drop-shadow-color: #000000CC;
 
-                for k[i] in ["Q", "E", "X", "C", "V", "Space"] : Rectangle {
-                    x: 4px; y: 4px + i * 34px;
-                    width: parent.width - 8px; height: 32px;
+                for k[i] in self.keys : Rectangle {
+                    x: parent.two-col ? 4px + Math.mod(i, 2) * (parent.cell-w + 4px) : 4px;
+                    y: parent.two-col ? 4px + Math.floor(i / 2) * 34px : 4px + i * 34px;
+                    width: parent.cell-w; height: 32px;
                     background: root.hk-key == k ? #3CE8FF1F : #00000000;
                     border-radius: 4px;
 
@@ -3872,7 +4026,7 @@ export component MainPanel inherits Window {
             if root.hk-menu == 3 : Rectangle {
                 x: 20px; y: 584px;
                 width: (parent.width - 68px) / 3;
-                height: 8px + 5 * 34px;
+                height: 8px + 6 * 34px;
                 background: #0E1422;
                 border-width: 1px;
                 border-color: Tokens.border-cyan;
@@ -3880,7 +4034,7 @@ export component MainPanel inherits Window {
                 drop-shadow-blur: 18px;
                 drop-shadow-color: #000000CC;
 
-                for m[i] in ["Alt", "Ctrl", "Shift", "Ctrl+Alt", "Alt+Shift"] : Rectangle {
+                for m[i] in ["None", "Alt", "Ctrl", "Shift", "Ctrl+Alt", "Alt+Shift"] : Rectangle {
                     x: 4px; y: 4px + i * 34px;
                     width: parent.width - 8px; height: 32px;
                     background: root.trans-hk-mod == m ? #3CE8FF1F : #00000000;
@@ -3889,7 +4043,7 @@ export component MainPanel inherits Window {
                     Text {
                         x: 10px; y: 0;
                         height: 32px;
-                        text: m;
+                        text: m == "None" ? I18n.t("Tanpa (1 Tombol)", "None (1-Key)") : m;
                         color: root.trans-hk-mod == m ? Tokens.halo-cyan : Tokens.text-main;
                         font-family: Tokens.font-sans;
                         font-size: Tokens.panel-font-min;
@@ -3906,9 +4060,13 @@ export component MainPanel inherits Window {
 
             // Translate Hotkey Key dropdown
             if root.hk-menu == 4 : Rectangle {
+                property <[string]> keys: root.trans-hk-mod == "None"
+                    ? ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "~", "Insert", "Pause"]
+                    : ["T", "R", "S", "D", "F1", "F2", "F3", "F4", "Space", "~"];
+                property <length> cell-w: (self.width - 12px) / 2;
                 x: 20px + ((parent.width - 68px) / 3) + 14px; y: 584px;
                 width: (parent.width - 68px) / 3;
-                height: 8px + 7 * 34px;
+                height: 8px + (root.trans-hk-mod == "None" ? 7 : 5) * 34px;
                 background: #0E1422;
                 border-width: 1px;
                 border-color: Tokens.border-cyan;
@@ -3916,9 +4074,10 @@ export component MainPanel inherits Window {
                 drop-shadow-blur: 18px;
                 drop-shadow-color: #000000CC;
 
-                for k[i] in ["T", "R", "S", "D", "F1", "F2", "Space"] : Rectangle {
-                    x: 4px; y: 4px + i * 34px;
-                    width: parent.width - 8px; height: 32px;
+                for k[i] in self.keys : Rectangle {
+                    x: 4px + Math.mod(i, 2) * (parent.cell-w + 4px);
+                    y: 4px + Math.floor(i / 2) * 34px;
+                    width: parent.cell-w; height: 32px;
                     background: root.trans-hk-key == k ? #3CE8FF1F : #00000000;
                     border-radius: 4px;
 

@@ -41,56 +41,132 @@ pub async fn prepare(
         return Err(AppError::BadRequest("messages[] is required".into()));
     }
 
+    struct ParsedTurn {
+        role: String,
+        text: String,
+        files: Vec<String>,
+        tool_call_id: Option<String>,
+        tool_name: Option<String>,
+    }
+
     let mut system: Vec<String> = Vec::new();
-    let mut convo = String::new();
-    let mut attachments: Vec<String> = Vec::new();
+    let mut parsed_turns: Vec<ParsedTurn> = Vec::with_capacity(messages.len());
     // tool_call_id -> function name, so role:"tool" turns stay attributable
     let mut call_names: HashMap<String, String> = HashMap::new();
 
     for msg in &messages {
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        let role = msg
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("user")
+            .to_string();
         let mut text = String::new();
-        extract_parts(msg.get("content"), &mut text, &mut attachments);
+        let mut msg_files: Vec<String> = Vec::new();
+        extract_parts(msg.get("content"), &mut text, &mut msg_files);
         let text = text.trim().to_string();
 
-        match role {
+        let mut call_line = String::new();
+        if role == "assistant" {
+            if let Some(calls) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                for c in calls {
+                    let name = c
+                        .pointer("/function/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool");
+                    let args = c
+                        .pointer("/function/arguments")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("{}");
+                    if let Some(id) = c.get("id").and_then(|v| v.as_str()) {
+                        call_names.insert(id.to_string(), name.to_string());
+                    }
+                    call_line.push_str(&format!(
+                        "\n[assistant called tool `{name}` with arguments {args}]"
+                    ));
+                }
+            }
+        }
+        let tool_call_id = msg
+            .get("tool_call_id")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let tool_name = msg
+            .get("name")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                tool_call_id
+                    .as_deref()
+                    .and_then(|id| call_names.get(id).map(|s| s.as_str()))
+            })
+            .map(ToString::to_string);
+        let full_text = if call_line.is_empty() {
+            text
+        } else {
+            format!("{text}{call_line}")
+        };
+        parsed_turns.push(ParsedTurn {
+            role,
+            text: full_text,
+            files: msg_files,
+            tool_call_id,
+            tool_name,
+        });
+    }
+
+    // Bind ref_file_ids only to the active message (latest user turn if it has files,
+    // otherwise the most recent turn with files) so DeepSeek never confuses old screenshots.
+    let is_user_role = |role: &str| {
+        !matches!(role, "system" | "developer" | "assistant" | "tool" | "function")
+    };
+    let last_user_idx = parsed_turns
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, t)| is_user_role(&t.role))
+        .map(|(i, _)| i);
+    let user_turn_count = parsed_turns
+        .iter()
+        .filter(|t| is_user_role(&t.role))
+        .count();
+    let active_attach_idx = match last_user_idx {
+        Some(idx) if !parsed_turns[idx].files.is_empty() => Some(idx),
+        _ => parsed_turns
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, t)| !t.files.is_empty())
+            .map(|(i, _)| i),
+    };
+
+    let mut convo = String::new();
+    let mut active_attachments: Vec<String> = Vec::new();
+    for (idx, turn) in parsed_turns.into_iter().enumerate() {
+        let ParsedTurn {
+            role,
+            text,
+            files: msg_files,
+            tool_call_id,
+            tool_name,
+        } = turn;
+        let file_count = msg_files.len();
+        let is_active = active_attach_idx == Some(idx);
+        if is_active {
+            active_attachments = msg_files;
+        }
+        match role.as_str() {
             "system" | "developer" => {
                 if !text.is_empty() {
                     system.push(text);
                 }
             }
             "assistant" => {
-                let mut line = text.clone();
-                if let Some(calls) = msg.get("tool_calls").and_then(|v| v.as_array()) {
-                    for c in calls {
-                        let name = c
-                            .pointer("/function/name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool");
-                        let args = c
-                            .pointer("/function/arguments")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("{}");
-                        if let Some(id) = c.get("id").and_then(|v| v.as_str()) {
-                            call_names.insert(id.to_string(), name.to_string());
-                        }
-                        line.push_str(&format!(
-                            "\n[assistant called tool `{name}` with arguments {args}]"
-                        ));
-                    }
-                }
-                if !line.trim().is_empty() {
-                    convo.push_str(&format!("Assistant: {}\n\n", line.trim()));
+                if !text.trim().is_empty() {
+                    convo.push_str(&format!("Assistant: {}\n\n", text.trim()));
                 }
             }
             "tool" | "function" => {
-                let call_id = msg.get("tool_call_id").and_then(|v| v.as_str());
-                let name = msg
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| call_id.and_then(|id| call_names.get(id).map(|s| s.as_str())))
-                    .unwrap_or("tool");
-                match call_id {
+                let name = tool_name.as_deref().unwrap_or("tool");
+                match tool_call_id.as_deref() {
                     Some(id) => {
                         convo.push_str(&format!("Tool result ({name}, id={id}): {text}\n\n"))
                     }
@@ -98,8 +174,28 @@ pub async fn prepare(
                 }
             }
             _ => {
-                if !text.is_empty() {
-                    convo.push_str(&format!("User: {}\n\n", text));
+                let mut turn_text = text;
+                if file_count > 0 && !is_active {
+                    let note = format!(
+                        "[Earlier turn attached {file_count} file(s) — already addressed in earlier reply]"
+                    );
+                    if turn_text.is_empty() {
+                        turn_text = note;
+                    } else {
+                        turn_text = format!("{turn_text}\n{note}");
+                    }
+                } else if file_count > 0 && is_active && user_turn_count > 1 && last_user_idx == Some(idx) {
+                    let note = format!(
+                        "[Attached {file_count} NEW file(s) to this latest message — focus your answer on these newly attached file(s), not earlier turns]"
+                    );
+                    if turn_text.is_empty() {
+                        turn_text = note;
+                    } else {
+                        turn_text = format!("{turn_text}\n\n{note}");
+                    }
+                }
+                if !turn_text.is_empty() {
+                    convo.push_str(&format!("User: {}\n\n", turn_text));
                 }
             }
         }
@@ -129,8 +225,8 @@ pub async fn prepare(
         }
     }
 
-    // images / files from content parts -> upload
-    for (idx, item) in attachments.iter().enumerate() {
+    // images / files from the active message only -> upload
+    for (idx, item) in active_attachments.iter().enumerate() {
         if let Some(id) = item.strip_prefix("id:") {
             ref_file_ids.push(id.to_string());
             continue;
@@ -239,4 +335,129 @@ fn filename_for(mime: &str, idx: usize) -> String {
         _ => "bin",
     };
     format!("upload-{idx}.{ext}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::deepseek::auth::AccountSpec;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn mock_client_and_account() -> (DeepSeekClient, Account) {
+        let cfg = Arc::new(Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            api_keys: Vec::new(),
+            admin_key: None,
+            upstream: "http://127.0.0.1:9".into(),
+            user_agent: "ua".into(),
+            app_version: "1".into(),
+            client_version: "1".into(),
+            completion_path: "/api/v0/chat/completion".into(),
+            pow_enabled: false,
+            reuse_session: false,
+            delete_session: true,
+            accounts_file: "accounts.mock.json".into(),
+            default_model: "deepseek-chat".into(),
+        });
+        let ds = DeepSeekClient::new(cfg).unwrap();
+        let acc = Account::new(
+            AccountSpec {
+                name: "test".into(),
+                cookie: String::new(),
+                token: Some("tok".into()),
+                source: "manual".into(),
+                profile: String::new(),
+                email: String::new(),
+            },
+            0,
+        );
+        (ds, acc)
+    }
+
+    #[tokio::test]
+    async fn multi_turn_attachments_only_bind_latest_turn_and_mark_older_turns() {
+        let (ds, acc) = mock_client_and_account();
+        let body = json!({
+            "model": "deepseek-chat",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "SS 1" },
+                        { "type": "file", "file": { "file_id": "f1" } }
+                    ]
+                },
+                { "role": "assistant", "content": "Ringkasan 1" },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "SS 2" },
+                        { "type": "file", "file": { "file_id": "f2" } }
+                    ]
+                },
+                { "role": "assistant", "content": "Ringkasan 2" },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "SS 3 terbaru" },
+                        { "type": "file", "file": { "file_id": "f3" } }
+                    ]
+                }
+            ]
+        });
+        let prepared = prepare(&body, &ds, &acc, "deepseek-chat").await.unwrap();
+        assert_eq!(prepared.ref_file_ids, vec!["f3".to_string()]);
+        assert_eq!(
+            prepared
+                .prompt
+                .matches("[Earlier turn attached 1 file(s)")
+                .count(),
+            2
+        );
+        assert!(prepared
+            .prompt
+            .contains("[Attached 1 NEW file(s) to this latest message"));
+    }
+
+    #[tokio::test]
+    async fn follow_up_without_new_attachment_keeps_only_most_recent_file_turn() {
+        let (ds, acc) = mock_client_and_account();
+        let body = json!({
+            "model": "deepseek-chat",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "SS 1" },
+                        { "type": "file", "file": { "file_id": "f1" } }
+                    ]
+                },
+                { "role": "assistant", "content": "Ringkasan 1" },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "SS 2" },
+                        { "type": "file", "file": { "file_id": "f2" } }
+                    ]
+                },
+                { "role": "assistant", "content": "Ringkasan 2" },
+                { "role": "user", "content": "Apa maksud kalimat terakhir di gambar tadi?" }
+            ]
+        });
+        let prepared = prepare(&body, &ds, &acc, "deepseek-chat").await.unwrap();
+        assert_eq!(prepared.ref_file_ids, vec!["f2".to_string()]);
+        assert_eq!(
+            prepared
+                .prompt
+                .matches("[Earlier turn attached 1 file(s)")
+                .count(),
+            1
+        );
+        assert!(!prepared
+            .prompt
+            .contains("[Attached 1 NEW file(s) to this latest message"));
+    }
 }

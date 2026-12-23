@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{watch, Mutex};
 
@@ -106,11 +107,41 @@ fn load_accounts_with_fallback(path: &str) -> Vec<AccountSpec> {
     Vec::new()
 }
 
+const WARM_MAX_AGE: Duration = Duration::from_secs(210);
+const WARM_EXPIRY_MARGIN_MS: u64 = 15_000;
+
+/// Pre-created session + solved PoW challenge ready for zero-latency completion start.
+#[derive(Debug, Clone)]
+pub struct WarmCompletion {
+    pub session_id: String,
+    pub pow_header: Option<String>,
+    pub created_at: Instant,
+    pub pow_expire_at_ms: u64,
+}
+
+impl WarmCompletion {
+    pub fn is_fresh(&self, now_ms: u64) -> bool {
+        if self.created_at.elapsed() >= WARM_MAX_AGE {
+            return false;
+        }
+        self.pow_expire_at_ms == 0 || now_ms.saturating_add(WARM_EXPIRY_MARGIN_MS) < self.pow_expire_at_ms
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub pool: AccountPool,
     pub ds: DeepSeekClient,
     pub sessions: Mutex<HashMap<String, String>>,
+    pub warm_completions: Mutex<HashMap<String, WarmCompletion>>,
+    pub warming_accounts: Mutex<HashSet<String>>,
     pub shutdown_tx: watch::Sender<bool>,
 }
 
@@ -157,6 +188,8 @@ impl AppState {
             pool,
             ds,
             sessions: Mutex::new(HashMap::new()),
+            warm_completions: Mutex::new(HashMap::new()),
+            warming_accounts: Mutex::new(HashSet::new()),
             shutdown_tx,
         })
     }
@@ -180,6 +213,124 @@ impl AppState {
 
     pub async fn forget_session(&self, name: &str) {
         self.sessions.lock().await.remove(name);
+        if let Some(warm) = self.warm_completions.lock().await.remove(name) {
+            if self.cfg.delete_session && !self.cfg.reuse_session {
+                if let Some(acc) = self.pool.snapshot().into_iter().find(|a| a.name == name) {
+                    let ds = self.ds.clone();
+                    tokio::spawn(async move {
+                        let _ = ds.delete_session(&acc, &warm.session_id).await;
+                    });
+                }
+            }
+        }
+    }
+
+    /// Takes a fresh pre-warmed `(session_id, pow_header)` pair if available.
+    /// Expired entries are discarded and cleaned up in the background.
+    pub async fn take_warm_completion(&self, acc_name: &str) -> Option<WarmCompletion> {
+        let entry = self.warm_completions.lock().await.remove(acc_name)?;
+        if entry.is_fresh(now_unix_ms()) {
+            return Some(entry);
+        }
+        if self.cfg.delete_session && !self.cfg.reuse_session {
+            if let Some(acc) = self.pool.snapshot().into_iter().find(|a| a.name == acc_name) {
+                let ds = self.ds.clone();
+                let sid = entry.session_id;
+                tokio::spawn(async move {
+                    let _ = ds.delete_session(&acc, &sid).await;
+                });
+            }
+        }
+        None
+    }
+
+    /// Pre-warms one `(session_id, pow_header)` pair in the background so the
+    /// next translate/chat call skips sequential pre-flight latency.
+    pub fn schedule_warm_completion(self: &Arc<Self>, acc: Arc<Account>) {
+        if self.cfg.reuse_session {
+            return;
+        }
+        let st = Arc::clone(self);
+        tokio::spawn(async move {
+            let now_ms = now_unix_ms();
+            {
+                let warm = st.warm_completions.lock().await;
+                if warm.get(&acc.name).is_some_and(|w| w.is_fresh(now_ms)) {
+                    return;
+                }
+            }
+            {
+                let mut warming = st.warming_accounts.lock().await;
+                if !warming.insert(acc.name.clone()) {
+                    return;
+                }
+            }
+
+            let res = tokio::try_join!(
+                st.ds.create_session(&acc),
+                st.ds.pow_header_with_expiry(&acc, &st.cfg.completion_path)
+            );
+            match res {
+                Ok((session_id, pow_opt)) => {
+                    let (pow_header, pow_expire_at_ms) = match pow_opt {
+                        Some((h, exp)) => (Some(h), exp),
+                        None => (None, 0),
+                    };
+                    let replaced = st.warm_completions.lock().await.insert(
+                        acc.name.clone(),
+                        WarmCompletion {
+                            session_id,
+                            pow_header,
+                            created_at: Instant::now(),
+                            pow_expire_at_ms,
+                        },
+                    );
+                    if let Some(old) = replaced {
+                        if st.cfg.delete_session && !st.cfg.reuse_session {
+                            let ds = st.ds.clone();
+                            let acc_old = acc.clone();
+                            tokio::spawn(async move {
+                                let _ = ds.delete_session(&acc_old, &old.session_id).await;
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("warm completion skipped for {}: {e}", acc.name);
+                }
+            }
+            st.warming_accounts.lock().await.remove(&acc.name);
+        });
+    }
+
+    /// Best-effort cleanup of unused pre-warmed upstream sessions on shutdown.
+    pub async fn cleanup_warm_sessions(&self) {
+        if !self.cfg.delete_session || self.cfg.reuse_session {
+            self.warm_completions.lock().await.clear();
+            return;
+        }
+        let entries: Vec<(String, WarmCompletion)> =
+            self.warm_completions.lock().await.drain().collect();
+        if entries.is_empty() {
+            return;
+        }
+        let snapshot = self.pool.snapshot();
+        let futs = entries.into_iter().filter_map(|(name, warm)| {
+            let acc = snapshot.iter().find(|a| a.name == name)?.clone();
+            let ds = self.ds.clone();
+            Some(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(600),
+                    ds.delete_session(&acc, &warm.session_id),
+                )
+                .await;
+            })
+        });
+        let _ = tokio::time::timeout(
+            Duration::from_millis(800),
+            futures_util::future::join_all(futs),
+        )
+        .await;
     }
 
     /// Atomically writes the account list to DS_ACCOUNTS_FILE and a `.bak`

@@ -13,7 +13,6 @@ pub mod provider;
 use std::sync::mpsc;
 use std::sync::Mutex;
 
-use base64::prelude::*;
 use serde_json::Value;
 
 pub use modules::clipboard::{image_png, sequence as clipboard_sequence};
@@ -22,12 +21,15 @@ pub use modules::cookie_extractor::{
     CookieSyncResult,
 };
 pub use modules::hotkey::{
-    parse_key_code, parse_modifier_code, set_translate_hotkey_callback,
-    simulate_translate_hotkey, start_global_hotkey_listener, update_global_hotkey,
-    update_translate_hotkey,
+    format_shortcut, is_no_modifier, is_safe_single_key, parse_key_code, parse_modifier_code,
+    set_translate_hotkey_callback, simulate_translate_hotkey, start_global_hotkey_listener,
+    update_global_hotkey, update_translate_hotkey,
 };
 pub use modules::i18n::{current_lang, is_en, set_lang, tr, tr_for, AppLang};
-pub use modules::screen_capture::{capture_screen_base64, capture_target_window_or_screen_base64};
+pub use modules::screen_capture::{
+    capture_raw_bgra, capture_screen_base64, capture_target_window_or_screen_base64,
+    capture_target_window_or_screen_raw, encode_bgra_to_jpeg, RawScreenCapture,
+};
 pub use modules::storage::{
     is_portable_mode, portable_accounts_path, portable_cache_dir, resolve_data_dir, topic_label,
     ChatMessage, MessageRecord, StorageManager, StoredSearchSource, TopicItem,
@@ -529,32 +531,36 @@ impl Core {
             let mut refreshed_auth = false;
             'attempts: for attempt in 0..2 {
                 let mut req_attempt = req.clone();
-                let mut uploaded_ids: Vec<String> = Vec::new();
-                let mut uploaded_parts: Vec<serde_json::Value> = Vec::new();
-                for path in &attachment_paths {
-                    match provider.upload_file(path).await {
-                        Ok(id) => {
-                            uploaded_ids.push(id.clone());
-                            uploaded_parts.push(serde_json::json!({
-                                "type": "file",
-                                "file": { "file_id": id }
-                            }));
+                // Upload multiple attachments concurrently while preserving input order.
+                let upload_futs = attachment_paths.iter().map(|path| {
+                    let prov = provider.clone();
+                    async move { prov.upload_file(path).await }
+                });
+                let uploaded_ids = match futures_util::future::try_join_all(upload_futs).await {
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        if attempt == 0
+                            && !refreshed_auth
+                            && is_auth_or_empty_pool_error(&e)
+                            && refresh_browser_sessions_async(&provider).await > 0
+                        {
+                            refreshed_auth = true;
+                            continue 'attempts;
                         }
-                        Err(e) => {
-                            if attempt == 0
-                                && !refreshed_auth
-                                && is_auth_or_empty_pool_error(&e)
-                                && refresh_browser_sessions_async(&provider).await > 0
-                            {
-                                refreshed_auth = true;
-                                continue 'attempts;
-                            }
-                            let prefix = tr("Lampiran gagal diunggah", "Attachment upload failed");
-                            let _ = tx.send(ChatEvent::Error(format!("{prefix}: {e}")));
-                            return;
-                        }
+                        let prefix = tr("Lampiran gagal diunggah", "Attachment upload failed");
+                        let _ = tx.send(ChatEvent::Error(format!("{prefix}: {e}")));
+                        return;
                     }
-                }
+                };
+                let uploaded_parts: Vec<serde_json::Value> = uploaded_ids
+                    .iter()
+                    .map(|id| {
+                        serde_json::json!({
+                            "type": "file",
+                            "file": { "file_id": id }
+                        })
+                    })
+                    .collect();
 
                 if !uploaded_parts.is_empty() {
                     if let Some(last) = req_attempt.messages.last_mut() {
@@ -636,16 +642,25 @@ impl Core {
         self.rt.block_on(self.provider.upload_file(path))
     }
 
-    /// Screenshot written to the app's cache folder so the UI can preview it
-    /// and reuse the same path when the message is sent.
-    pub fn capture_to_file(&self, target_window_only: bool) -> Result<std::path::PathBuf, String> {
+    /// Raw BGRA screen grab with zero JPEG/base64 overhead (used by fast WinRT OCR).
+    pub fn capture_raw_screen(&self, target_window_only: bool) -> Result<RawScreenCapture, String> {
+        if target_window_only {
+            capture_target_window_or_screen_raw(None)
+        } else {
+            capture_raw_bgra(None)
+        }
+    }
+
+    /// Encodes a raw BGRA capture straight to a JPEG file in the portable cache
+    /// directory with zero base64 roundtrip.
+    pub fn save_raw_capture_as_jpeg(
+        &self,
+        raw: &RawScreenCapture,
+        max_edge: u32,
+        quality: u8,
+    ) -> Result<std::path::PathBuf, String> {
         static SHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let raw = self.capture_screen(target_window_only)?;
-        // The capture layer returns a full data URL ("data:image/jpeg;base64,...").
-        let b64 = raw.rsplit(',').next().unwrap_or(&raw);
-        let bytes = BASE64_STANDARD
-            .decode(b64.as_bytes())
-            .map_err(|e| format!("decode screenshot: {e}"))?;
+        let bytes = encode_bgra_to_jpeg(raw, max_edge, quality)?;
         let dir = portable_cache_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let stamp = std::time::SystemTime::now()
@@ -656,6 +671,13 @@ impl Core {
         let path = dir.join(format!("shot-{stamp}-{seq}.jpg"));
         std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
         Ok(path)
+    }
+
+    /// Screenshot written to the app's cache folder so the UI can preview it
+    /// and reuse the same path when the message is sent.
+    pub fn capture_to_file(&self, target_window_only: bool) -> Result<std::path::PathBuf, String> {
+        let raw = self.capture_raw_screen(target_window_only)?;
+        self.save_raw_capture_as_jpeg(&raw, 1440, 78)
     }
 
     // ---------------------------------------------------------------- storage

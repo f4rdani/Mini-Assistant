@@ -289,15 +289,11 @@ impl ProviderClient {
     /// Uploads a file to the provider API and returns its id, which can then be
     /// referenced as a file part inside a message.
     pub async fn upload_file(&self, path: &std::path::Path) -> Result<String, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("baca file: {e}"))?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("upload.bin")
-            .to_string();
+        let raw_bytes = std::fs::read(path).map_err(|e| format!("baca file: {e}"))?;
+        let (name, mime, bytes) = optimize_image_for_upload(path, raw_bytes);
         let part = reqwest::multipart::Part::bytes(bytes)
             .file_name(name)
-            .mime_str(mime_for(path))
+            .mime_str(mime)
             .map_err(|e| e.to_string())?;
         let form = reqwest::multipart::Form::new().part("file", part);
 
@@ -539,6 +535,80 @@ pub fn mime_for(path: &std::path::Path) -> &'static str {
     }
 }
 
+/// Shrinks oversized PNG/JPEG screenshots to at most `1440px` JPEG (q=78)
+/// before uploading so vision calls stay fast while keeping text readable.
+fn optimize_image_for_upload(
+    path: &std::path::Path,
+    raw_bytes: Vec<u8>,
+) -> (String, &'static str, Vec<u8>) {
+    let orig_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("upload.bin")
+        .to_string();
+    let orig_mime = mime_for(path);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+        return (orig_name, orig_mime, raw_bytes);
+    }
+
+    const MAX_EDGE: u32 = 1440;
+    const SIZE_THRESHOLD: usize = 180_000;
+
+    // Fast path: skip decode when JPEG is already small and dimensions fit.
+    let needs_check = raw_bytes.len() > SIZE_THRESHOLD || ext == "png";
+    if !needs_check {
+        if let Ok((w, h)) = image::image_dimensions(path) {
+            if w.max(h) <= MAX_EDGE {
+                return (orig_name, orig_mime, raw_bytes);
+            }
+        }
+    }
+
+    let Ok(decoded) = image::load_from_memory(&raw_bytes) else {
+        return (orig_name, orig_mime, raw_bytes);
+    };
+    let (w, h) = (decoded.width(), decoded.height());
+    if raw_bytes.len() <= SIZE_THRESHOLD && w.max(h) <= MAX_EDGE {
+        return (orig_name, orig_mime, raw_bytes);
+    }
+
+    let resized = if w.max(h) > MAX_EDGE {
+        let scale = MAX_EDGE as f64 / w.max(h) as f64;
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        decoded.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgb = resized.to_rgb8();
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 78);
+    if enc
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .is_ok()
+        && out.len() < raw_bytes.len()
+    {
+        let jpg_name = std::path::Path::new(&orig_name)
+            .with_extension("jpg")
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload.jpg")
+            .to_string();
+        return (jpg_name, "image/jpeg", out);
+    }
+    (orig_name, orig_mime, raw_bytes)
+}
+
 /// True for the formats DeepSeek accepts as vision input.
 pub fn is_image(path: &std::path::Path) -> bool {
     matches!(
@@ -598,5 +668,38 @@ mod tests {
         .unwrap();
         assert!(!fail.ok);
         assert!(fail.error.as_deref().unwrap().contains("40003"));
+    }
+
+    #[test]
+    fn optimize_image_for_upload_compresses_large_png_to_smaller_jpeg() {
+        let (w, h) = (2000u32, 1200u32);
+        let mut img = image::RgbImage::new(w, h);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let r = ((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xFF) as u8;
+            let g = ((x.wrapping_mul(13) + y.wrapping_mul(53)) & 0xFF) as u8;
+            let b = ((x.wrapping_mul(29) ^ y.wrapping_mul(71)) & 0xFF) as u8;
+            *px = image::Rgb([r, g, b]);
+        }
+        let mut png_bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png_bytes)
+            .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+            .expect("encode png");
+        use image::ImageEncoder;
+        let orig_len = png_bytes.len();
+
+        let (name, mime, opt) =
+            optimize_image_for_upload(std::path::Path::new("capture.png"), png_bytes);
+        assert_eq!(name, "capture.jpg");
+        assert_eq!(mime, "image/jpeg");
+        assert!(opt.len() < orig_len, "expected {} < {}", opt.len(), orig_len);
+        let decoded = image::load_from_memory(&opt).expect("decode optimized jpeg");
+        assert!(decoded.width().max(decoded.height()) <= 1440);
+
+        let txt_raw = b"hello world".to_vec();
+        let (tname, tmime, tbytes) =
+            optimize_image_for_upload(std::path::Path::new("notes.txt"), txt_raw.clone());
+        assert_eq!(tname, "notes.txt");
+        assert_eq!(tmime, "text/plain");
+        assert_eq!(tbytes, txt_raw);
     }
 }

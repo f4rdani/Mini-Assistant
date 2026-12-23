@@ -15,11 +15,25 @@
 //! `wasm_solve` writes a status i32 at `retptr` and the answer as f64 at
 //! `retptr + 8`. Status 0 means "no solution within the search budget".
 
+use std::sync::OnceLock;
+
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use wasmi::{Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
 
 const WASM: &[u8] = include_bytes!("../../assets/deepseek_hash_v1.wasm");
+static COMPILED_WASM: OnceLock<Result<(Engine, Module), String>> = OnceLock::new();
+
+/// Normalizes upstream PoW `expire_at` timestamps into Unix milliseconds.
+pub fn normalize_expire_ms(expire_at: u64) -> u64 {
+    if expire_at == 0 {
+        0
+    } else if expire_at < 10_000_000_000 {
+        expire_at.saturating_mul(1000)
+    } else {
+        expire_at
+    }
+}
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PowChallenge {
@@ -65,11 +79,18 @@ struct Wasm {
 
 impl Wasm {
     fn new() -> anyhow::Result<Self> {
-        let engine = Engine::default();
-        let module = Module::new(&engine, WASM)?;
-        let mut store = Store::new(&engine, ());
-        let linker = Linker::<()>::new(&engine);
-        let instance: Instance = linker.instantiate_and_start(&mut store, &module)?;
+        let (engine, module) = COMPILED_WASM
+            .get_or_init(|| {
+                let engine = Engine::default();
+                Module::new(&engine, WASM)
+                    .map(|m| (engine, m))
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("pow wasm compile failed: {e}"))?;
+        let mut store = Store::new(engine, ());
+        let linker = Linker::<()>::new(engine);
+        let instance: Instance = linker.instantiate_and_start(&mut store, module)?;
 
         let memory = instance
             .get_memory(&store, "memory")
@@ -175,4 +196,20 @@ fn encode(ch: &PowChallenge, answer: u64) -> String {
         "target_path": ch.target_path,
     });
     base64::engine::general_purpose::STANDARD.encode(payload.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_module_is_cached_and_expire_ms_normalizes_seconds() {
+        assert_eq!(normalize_expire_ms(0), 0);
+        assert_eq!(normalize_expire_ms(1_700_000_000), 1_700_000_000_000);
+        assert_eq!(normalize_expire_ms(1_700_000_000_123), 1_700_000_000_123);
+
+        // Instantiating twice reuses the single compiled module cleanly.
+        let _w1 = Wasm::new().expect("first wasm instance");
+        let _w2 = Wasm::new().expect("second cached wasm instance");
+    }
 }

@@ -211,12 +211,12 @@ pub fn enable_acrylic(hwnd: *mut c_void, force: bool) -> bool {
 /// viewers or back-to-back writes by the UI toolkit.
 unsafe fn open_clipboard_retry() -> bool {
     use windows_sys::Win32::System::DataExchange::OpenClipboard;
-    for attempt in 0..8 {
+    for attempt in 0..20 {
         if OpenClipboard(std::ptr::null_mut()) != 0 {
             return true;
         }
-        if attempt < 7 {
-            std::thread::sleep(std::time::Duration::from_millis(3));
+        if attempt < 19 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
     false
@@ -1162,6 +1162,28 @@ pub fn acquire_single_instance(name: &str) -> Option<SingleInstanceGuard> {
             return None;
         }
         Some(SingleInstanceGuard(handle))
+    }
+}
+
+/// Restores, shows, and brings a window cleanly to the foreground.
+/// When `keep_topmost` is false (e.g. `MainPanel`), briefly toggles `HWND_TOPMOST`
+/// -> `HWND_NOTOPMOST` so Windows raises it above borderless fullscreen games
+/// without pinning it permanently on top.
+pub fn bring_window_to_front(hwnd: *mut c_void, keep_topmost: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    unsafe {
+        ShowWindow(hwnd, SW_RESTORE);
+        ShowWindow(hwnd, SW_SHOW);
+        if keep_topmost {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        } else {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+        SetForegroundWindow(hwnd);
     }
 }
 
